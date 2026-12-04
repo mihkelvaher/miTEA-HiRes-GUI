@@ -1140,15 +1140,28 @@ pub fn run() {
         .on_window_event(|window, event| {
             // Do not leave orphaned compute processes behind when the window closes.
             if let tauri::WindowEvent::Destroyed = event {
-                let st = window.state::<AppState>();
-                st.jobs.queue.lock().unwrap().clear();
-                for pid in st.jobs.pids.lock().unwrap().values() {
-                    runner::kill_tree(*pid);
-                }
+                stop_all(&window.state::<AppState>().jobs);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // Quitting (Cmd+Q, the Dock or app menu) ends the event loop without
+            // necessarily destroying the window first. Runs live in their own process
+            // group, so nothing else would stop them: they would keep using every CPU.
+            if let tauri::RunEvent::Exit = event {
+                stop_all(&app.state::<AppState>().jobs);
+            }
+        });
+}
+
+/// Drop queued runs and kill every running process (runs and setup).
+fn stop_all(jobs: &runner::Jobs) {
+    jobs.queue.lock().unwrap().clear();
+    let pids: Vec<u32> = jobs.pids.lock().unwrap().values().copied().collect();
+    for pid in pids {
+        runner::kill_tree(pid);
+    }
 }
 
 #[cfg(test)]
