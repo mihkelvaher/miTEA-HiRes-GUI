@@ -1,0 +1,76 @@
+# Decisions and gotchas
+
+This file tracks two things: decisions that still need an owner, and the upstream behaviour
+(miTEA-HiRes 0.0.19) the GUI has to work around. Each item says what the app does **today**, so
+any of them can be revisited.
+
+Status: 🟡 open decision (a default is in place) · ✅ handled in the app · ⚠️ upstream problem (workaround or warning only)
+
+---
+
+## 1. Open decisions
+
+| # | Decision | Default today | Options / notes |
+|---|----------|---------------|-----------------|
+| D1 | **How Python is provided** | 🟡 Detect existing interpreters, or create an app-managed venv (`<appdata>/python-env`) from a Python 3.8–3.11 the user already has, then `pip install mitea-hires`. | (a) as today. (b) Bundle a relocatable Python, e.g. python-build-standalone, plus pre-built wheels: works offline with no prerequisites, but adds ~150–250 MB per OS/arch and needs signing. (c) Use `uv` to fetch Python 3.11 on demand: small app, but it needs network access. **Recommendation:** (c) if network access is acceptable, otherwise (b). Today a user with no Python 3.8–3.11 is stuck. |
+| D2 | **Copy vs reference dropped data** | 🟡 Copy into the project by default. A checkbox switches to reference-in-place. | Copying protects originals: upstream unzips `.gz` files and writes `<dataset>.pkl` into the data folder. It also doubles disk usage, and Visium plus raw matrices can be many GB. Alternatives: hard-links (same volume only, and Windows needs NTFS), or a per-run staging folder made of symlinks (on Windows, symlinks need Developer Mode). |
+| D3 | **Workspace location** | 🟡 `~/Documents/miTEA-HiRes` (changeable). | On Windows, Documents is often OneDrive-synced, so multi-GB results would get uploaded. A non-synced default may be better. Detecting OneDrive or iCloud paths and warning about them is not done yet. |
+| D4 | **Concurrency** | 🟡 One run at a time, in a global FIFO queue. | Upstream already uses every CPU by default. Possible option: allow N parallel runs when `cpus` is set. |
+| D5 | **Deleting things** | 🟡 Removing an input deletes its *copied* data after a confirm. No UI exists to delete projects or runs. | Should deletes go to the OS trash instead (the `trash` crate)? Do we need run deletion and a disk-usage view? |
+| D6 | **Recipe scope** | 🟡 Global, in `<workspace>/recipes`, exportable as JSON. | Should recipes also be per-project, or shareable via a team folder? Today a recipe stores every flag except data path, dataset name and results path, and records its data type and miTEA version to warn on mismatch. |
+| D7 | **What “rerun” means** | 🟡 “Reuse” loads the params and input into the form. Nothing re-runs automatically. | One-click exact rerun? It would need the cached `.pkl` handling described in G1. |
+| D8 | **Code signing / notarization** | 🟡 None. | macOS Gatekeeper blocks unsigned apps, which needs an Apple Developer ID and notarization. Windows SmartScreen warns, which needs an OV/EV certificate. Both are needed before handing the app to non-technical users. |
+| D9 | **Auto-update of the app / of miTEA-HiRes** | 🟡 A manual “Install / update miTEA-HiRes” button. | Should we pin a known-good miTEA-HiRes version instead of the latest? Upstream changes could break validations that mirror its file rules. |
+| D10 | **Upstream fixes vs GUI workarounds** | 🟡 Workarounds only. | Several gotchas below are easy upstream PRs: the full miR-list species check, `is not` string comparisons, the substring populations, and a `--no_cache` flag. Worth proposing them to the maintainers. |
+| D11 | **Telemetry / crash reports** | 🟡 None. | Probably keep it that way, since this is research data. |
+| D12 | **Result viewing in-app** | 🟡 Opens the HTML report and the results folder with OS apps. | Could embed the report and figures in the app. |
+
+---
+
+## 2. Upstream behaviour the GUI must handle
+
+### Input / file detection
+- **G1 ✅ Cached `.pkl` silently wins.** After a preprocessed single-cell run, upstream writes `<dataset_name>.pkl` into `data_path`. Every later run then loads **any** `.pkl` it finds first (`glob(...)[0]`). It ignores new files, the sample size and other changes. *App:* new `.pkl` files are moved into that run's output folder after each run. A `.pkl` already present is shown as a warning, and several `.pkl` files are an error.
+- **G2 ✅ Input folder is modified.** Preprocessing unzips every `*.gz` next to the original. *App:* data is copied by default (D2), and referenced inputs show a warning.
+- **G3 ✅ Only the top level is scanned** (single-cell). Matrices in sub-folders are ignored, and the app detects this.
+- **G4 ✅ Format priority** is `pkl > txt > mtx > tsv`. Mixed formats are silently partially ignored, so the app warns.
+- **G5 ✅ 10X single-cell naming** must be `PREFIX_anything.mtx` + `PREFIX_genes.tsv` + `PREFIX_barcodes.tsv`. A plain `matrix.mtx` (no prefix) or modern `features.tsv` naming fails deep inside the run. The app reports this with a rename hint. *Possible:* offer automatic renaming for copied inputs.
+- **G6 ✅ Spatial detection** is driven only by a `filtered_feature_bc_matrix` folder. The app also checks for `matrix.mtx`, `features.tsv` (with 2+ columns) and `barcodes.tsv`, and for the `spatial` folder with position files. Visium HD parquet is not supported.
+- **G7 ✅ Without preprocessing**, `.gz` files are *not* unzipped, so gz-only input fails, and more than one matrix of a type is an error.
+- **G8 ✅ Multi-file sampling.** With N `.txt`/`.tsv` files, upstream samples `sample_size / N` columns **from each file** and crashes with "Cannot take a larger sample than population" when a file is smaller. The app reads headers and blocks this up front.
+- **G9 ✅ Unsupported formats** (`.h5`, `.h5ad`, `.loom`, `.rds`, comma-separated `.csv`) are flagged.
+- **G10 ⚠️ `.tsv` read with `on_bad_lines='skip'`.** Malformed rows vanish silently. The app shows an info note only.
+- **G11 ⚠️ Memory.** Visium matrices are densified with `todense()`, and txt matrices load fully. The app shows a dense-size estimate. *Not done:* comparison with system RAM (needs `sysinfo`).
+- **G12 🟡 Disk space** is not checked before copying or running. Add a free-space check of at least 2–3× the input size.
+- **G13 ✅ OS junk files** (`.DS_Store`, `._*`, `Thumbs.db`) are skipped when copying and inspecting. They could otherwise match globs.
+
+### Parameters
+- **G14 ✅ miR list species check** upstream only looks at the **first** entry. The app checks every entry's prefix, and checks every name against the installed package's bundled miRTarBase list.
+- **G15 ✅ Populations are matched as substrings and as regex** (`str.contains`). The app blocks labels where one contains the other, warns on regex metacharacters, and counts the cells that match each label from the headers or barcodes. Labels that match nothing are blocked.
+- **G16 ✅ Data-type-specific flags.** `thresh` and `filter_spots` are spatial only; `populations`, `preprocess` and `sample_size` are single-cell only. The app hides or ignores them as appropriate and only passes the relevant flags.
+- **G17 ✅ `dataset_name` becomes a file and folder name.** It is restricted to `[A-Za-z0-9._-]` and 80 characters, because of Windows `MAX_PATH`.
+- **G18 ✅ `results_path` semantics.** Results land in `results_path/dataset_name`. The app passes `outputs/<run_id>` so runs never overwrite each other.
+- **G19 ⚠️ `data_type is not 'spatial'`** uses identity instead of equality upstream. It works thanks to string interning, but is fragile (D10).
+
+### Environment / process
+- **G20 ✅ numpy 1.23 / pandas 1.5.2 pins** mean Python 3.8–3.11 only. Newer Python versions are flagged. Apple Silicon needs Python ≥3.9 to get wheels.
+- **G21 ✅ macOS GUI apps don't inherit the shell `PATH`**, so `python3` from conda or pyenv is not found. The app scans conda, pyenv, Homebrew and python.org locations explicitly.
+- **G22 ✅ Windows Store `python.exe` stubs** (`WindowsApps`) open the Store and are skipped. `CREATE_NO_WINDOW` prevents console windows from popping up.
+- **G23 ✅ User site-packages leaking in.** The app sets `PYTHONNOUSERSITE=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1` and `MPLBACKEND=Agg`.
+- **G24 ✅ Cancelling must kill multiprocessing workers.** On Unix the run gets its own process group, which receives SIGTERM and then SIGKILL after 5 s. On Windows the app uses `taskkill /T /F`. The window closing kills active runs.
+- **G25 ✅ Progress** is parsed from tqdm `\r` updates during the microRNA loop. Loading, preprocessing and UMAP show “loading / preprocessing…” because they print no progress.
+- **G26 ✅ App quits mid-run.** Runs left `running` or `queued` show as `interrupted` on next launch.
+- **G27 ⚠️ Non-ASCII / OneDrive / network paths.** The app warns on non-ASCII paths only. Network drives (SMB) are slow for multiprocessing reads, and this is untested.
+- **G28 🟡 Windows long paths (>260 chars).** Deep workspace, results and figure paths can exceed the limit. Python needs the `LongPathsEnabled` registry setting. Not detected yet.
+- **G29 🟡 Antivirus on Windows** can lock freshly unzipped files and slow multiprocessing heavily. Untested.
+- **G30 ⚠️ Reproducibility.** Upstream random sampling is unseeded (`seed=None`), so two runs on the same data with the same recipe give different cell subsets. Each run records the full command, its parameters and the miTEA-HiRes version, but results are still not bit-reproducible. Worth an upstream `--seed` flag.
+
+---
+
+## 3. Not built yet (candidate next steps)
+- One-click environment provisioning without a pre-installed Python (D1).
+- Disk-space and RAM checks (G11, G12).
+- Auto-rename fixes for 10X naming (G5).
+- Deleting runs and projects, and disk usage per project (D5).
+- Signed installers and CI builds for macOS (arm64 + x64) and Windows (D8).
+- Opening the report in-app (D12).

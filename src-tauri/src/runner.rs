@@ -352,3 +352,40 @@ mod tests {
         assert_eq!(super::parse_tqdm("I1204 Using 8 cpus."), None);
     }
 }
+
+/// End-to-end check against a real Python with mitea-hires installed:
+/// `MITEA_PYTHON=/path/to/python MITEA_DATA=/path/to/dataset cargo test e2e -- --ignored --nocapture`
+#[cfg(test)]
+mod e2e {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn e2e_cli() {
+        let py = std::env::var("MITEA_PYTHON").expect("MITEA_PYTHON");
+        let data = PathBuf::from(std::env::var("MITEA_DATA").expect("MITEA_DATA"));
+        let out = std::env::temp_dir().join(format!("mitea-e2e-{}", std::process::id()));
+        let input = InputSet {
+            id: "i".into(), name: "e2e".into(), original_paths: vec![], mode: "copied".into(),
+            data_path: data.to_string_lossy().into(), added: now(), summary: crate::inspect::inspect(&data),
+        };
+        let mut p = RunParams::default();
+        p.sample_size = 200;
+        p.populations = vec!["CTRL".into(), "DIS".into()];
+        p.mir_list = std::env::var("MITEA_MIRS").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
+        let env = crate::python::probe(&py, Path::new("/nonexistent"));
+        let issues = crate::inspect::validate(&p, "e2e", Some(&input), Some(&env));
+        for i in &issues { println!("{:?} [{}] {}", i.level, i.field, i.message); }
+        assert!(!issues.iter().any(|i| i.level == Level::Error));
+        let args = mitea_args(&input, "e2e", &out, &p);
+        println!("$ {}", shell_join(&py, &args));
+        let mut cmd = Command::new(&py);
+        cmd.args(&args);
+        python_env(&mut cmd);
+        let st = cmd.status().unwrap();
+        assert!(st.success());
+        let files = walk_files(&out.join("e2e"));
+        println!("{} output files, e.g. {:?}", files.len(), files.iter().take(5).collect::<Vec<_>>());
+        assert!(files.iter().any(|(f, _)| f.extension().map(|x| x == "html").unwrap_or(false)));
+    }
+}
