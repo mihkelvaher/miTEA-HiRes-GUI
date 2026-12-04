@@ -26,3 +26,7 @@ dist-ssr
 # Rust
 src-tauri/target
 src-tauri/gen/schemas
+
+# Sidecars and wheels are produced by scripts/ (see README)
+src-tauri/binaries/
+src-tauri/resources/wheels/*.whl

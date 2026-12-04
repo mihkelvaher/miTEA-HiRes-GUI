@@ -127,3 +127,7 @@ legend { font-size: 12px; font-weight: 600; padding: 0 4px; }
 .toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; z-index: 200; }
 .toast { padding: 9px 14px; border-radius: 8px; background: #1f2937; color: #fff; font-size: 13px; max-width: 560px; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.2); }
 .toast.ok { background: #166534; } .toast.error { background: #991b1b; } .toast.warn { background: #92400e; }
+button.big { padding: 9px 18px; font-size: 15px; }
+.ok-box { background: #dcfce7; color: #166534; padding: 8px 12px; border-radius: 8px; }
+@media (prefers-color-scheme: dark) { .ok-box { background: #14321f; color: #86efac; } }
+.advanced { border-left: 2px solid var(--border); padding-left: 12px; margin-top: 6px; }

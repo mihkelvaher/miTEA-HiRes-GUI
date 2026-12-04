@@ -58,6 +58,8 @@ export const api = {
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
   detectPythons: () => invoke<PythonEnv[]>("detect_pythons"),
   getEnv: (refresh = false) => invoke<PythonEnv | null>("get_env", { refresh }),
+  autoSetup: () => invoke<string>("auto_setup"),
+  hasUv: () => invoke<boolean>("has_uv"),
   setupEnv: (basePython: string, upgradeOnly: boolean) => invoke<string>("setup_env", { basePython, upgradeOnly }),
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string) => invoke<Project>("create_project", { name }),

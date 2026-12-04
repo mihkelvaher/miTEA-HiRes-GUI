@@ -456,7 +456,7 @@ pub fn validate(
         Some(env) if !env.version_ok => v.push(Issue::warn(
             "env",
             format!(
-                "Python {} detected. miTEA-HiRes pins numpy 1.23 / pandas 1.5.2, which only install on Python 3.8–3.11.",
+                "Python {} detected. miTEA-HiRes pins numpy 1.23 / pandas 1.5.2, (numpy 1.23.0 has wheels only for Python 3.8–3.10).",
                 env.version.clone().unwrap_or_default()
             ),
         )),

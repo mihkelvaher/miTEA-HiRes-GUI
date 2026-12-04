@@ -93,44 +93,35 @@ async fn get_env(state: S<'_>, refresh: bool) -> Res<Option<PythonEnv>> {
     Ok(Some(env))
 }
 
-/// Create (or update) an app-managed venv and install miTEA-HiRes into it.
-/// Returns the job id; progress is streamed via `job-output` / `command-log`.
-#[tauri::command]
-fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) -> Res<String> {
+struct Step {
+    label: String,
+    prog: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn step(label: &str, prog: impl Into<String>, args: &[&str], env: &[(String, String)]) -> Step {
+    Step { label: label.into(), prog: prog.into(), args: args.iter().map(|s| s.to_string()).collect(), env: env.to_vec() }
+}
+
+/// Run setup steps in order on a background thread, logging each one to the command log.
+/// If xlmhg's compiled extension is still missing afterwards, try to build it (needs a
+/// C compiler). Emits `setup-finished` with the interpreter that was set up.
+fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: String) -> String {
     let store = state.store();
     let jobs = state.jobs.clone();
-    let venv_py = python::managed_venv_python(&state.app_data);
-    let venv_dir = state.app_data.join("python-env");
+    let app_data = state.app_data.clone();
     let log = store.root.join("logs").join(format!("setup-{}.log", new_id()));
-    let group = new_id();
-    let target_py = if upgrade_only { base_python.clone() } else { venv_py.to_string_lossy().to_string() };
-
-    let mut steps: Vec<(String, String, Vec<String>)> = vec![];
-    if !upgrade_only {
-        steps.push(("Create Python environment".into(), base_python.clone(), vec![
-            "-m".into(), "venv".into(), venv_dir.to_string_lossy().into(),
-        ]));
-    }
-    steps.push(("Upgrade pip".into(), target_py.clone(), vec![
-        "-m".into(), "pip".into(), "install".into(), "--upgrade".into(), "pip".into(),
-    ]));
-    steps.push(("Install miTEA-HiRes".into(), target_py.clone(), vec![
-        "-m".into(), "pip".into(), "install".into(), "--upgrade".into(), "mitea-hires".into(),
-    ]));
-    steps.push(("Build xlmhg C extension (needs a C compiler)".into(), target_py.clone(), vec![
-        "-c".into(), python::FIX_XLMHG.into(),
-    ]));
-
-    let gid = group.clone();
+    let gid = new_id();
+    let group = gid.clone();
     std::thread::spawn(move || {
-        let mut ok = true;
-        for (i, (label, prog, args)) in steps.into_iter().enumerate() {
+        let run = |i: usize, s: &Step| -> bool {
             let mut entry = CommandEntry {
                 id: format!("{gid}-{i}"),
                 project_id: None,
                 kind: "setup".into(),
-                label,
-                command: shell_join(&prog, &args),
+                label: s.label.clone(),
+                command: shell_join(&s.prog, &s.args),
                 cwd: None,
                 status: "running".into(),
                 started: now(),
@@ -140,8 +131,11 @@ fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) 
             };
             log_command(&app, &store, &entry);
             let _ = append_line(&log, &format!("$ {}", entry.command));
-            let mut cmd = Command::new(&prog);
-            cmd.args(&args);
+            let mut cmd = Command::new(&s.prog);
+            cmd.args(&s.args);
+            for (k, v) in &s.env {
+                cmd.env(k, v);
+            }
             let res = runner::run_streaming(&app, &jobs, &gid, cmd, &log);
             entry.ended = Some(now());
             match res {
@@ -155,14 +149,111 @@ fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) 
                 }
             }
             log_command(&app, &store, &entry);
-            if entry.status != "succeeded" {
-                ok = false;
-                break;
-            }
+            entry.status == "succeeded"
+        };
+        let mut ok = steps.iter().enumerate().all(|(i, s)| run(i, s));
+        if ok && !python::probe(&target_py, &app_data).xlmhg_compiled {
+            let fix = step("Build xlmhg C extension (no prebuilt wheel; needs a C compiler)", target_py.clone(), &["-c", python::FIX_XLMHG], &[]);
+            ok = run(steps.len(), &fix) && python::probe(&target_py, &app_data).xlmhg_compiled;
         }
         let _ = app.emit("setup-finished", serde_json::json!({ "jobId": gid, "ok": ok, "python": target_py }));
     });
-    Ok(group)
+    group
+}
+
+/// Locate uv: the copy bundled next to the app executable, else a user install.
+fn find_uv() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "uv.exe" } else { "uv" };
+    let mut c = vec![];
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            c.push(dir.join(exe));
+        }
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    if let Some(h) = home {
+        c.push(h.join(".local/bin").join(exe));
+        c.push(h.join(".cargo/bin").join(exe));
+    }
+    c.push(PathBuf::from("/opt/homebrew/bin/uv"));
+    c.push(PathBuf::from("/usr/local/bin/uv"));
+    if let Some(path) = std::env::var_os("PATH") {
+        c.extend(std::env::split_paths(&path).map(|d| d.join(exe)));
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// Folder with prebuilt xlmhg wheels shipped with the app.
+fn wheels_dir(app: &AppHandle) -> Option<PathBuf> {
+    let bundled = app.path().resource_dir().ok().map(|d| d.join("wheels"));
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("wheels");
+    [bundled, Some(dev)].into_iter().flatten().find(|d| d.is_dir())
+}
+
+pub const PYTHON_VERSION: &str = "3.10";
+pub const MITEA_PIN: &str = "mitea-hires==0.0.19";
+pub const SETUPTOOLS_PIN: &str = "setuptools<81";
+
+/// One click, no prerequisites: uv downloads a standalone Python 3.10 into the app's data
+/// folder, creates a private venv, and installs the pinned miTEA-HiRes plus the bundled
+/// xlmhg wheel. Nothing outside the app's data folder is touched.
+#[tauri::command]
+fn auto_setup(app: AppHandle, state: S) -> Res<String> {
+    let uv = find_uv().ok_or("The bundled 'uv' tool is missing from this build. Use Advanced setup with an existing Python 3.8–3.10.")?;
+    let uv = uv.to_string_lossy().to_string();
+    let venv_dir = state.app_data.join("python-env");
+    let venv_py = python::managed_venv_python(&state.app_data).to_string_lossy().to_string();
+    let env = vec![
+        ("UV_PYTHON_INSTALL_DIR".to_string(), state.app_data.join("python").to_string_lossy().to_string()),
+        ("UV_CACHE_DIR".to_string(), state.app_data.join("uv-cache").to_string_lossy().to_string()),
+        ("UV_NO_CONFIG".to_string(), "1".to_string()),
+    ];
+    let venv = venv_dir.to_string_lossy().to_string();
+    let mut install: Vec<String> = vec!["pip".into(), "install".into(), "--python".into(), venv_py.clone()];
+    if let Some(w) = wheels_dir(&app) {
+        install.push("--find-links".into());
+        install.push(w.to_string_lossy().into());
+    }
+    // xlmhg imports pkg_resources, which setuptools ≥ 81 no longer ships.
+    install.extend([MITEA_PIN.to_string(), "xlmhg==2.5.4".to_string(), SETUPTOOLS_PIN.to_string()]);
+    let steps = vec![
+        step("Download Python 3.10", uv.clone(), &["python", "install", PYTHON_VERSION], &env),
+        step("Create private Python environment", uv.clone(),
+            &["venv", "--clear", "--seed", "--managed-python", "--python", PYTHON_VERSION, &venv], &env),
+        Step {
+            label: "Install miTEA-HiRes".into(),
+            prog: uv.clone(),
+            args: install,
+            env: env.clone(),
+        },
+    ];
+    Ok(run_setup(app, &state, steps, venv_py))
+}
+
+/// Advanced: create a venv from a given interpreter, or (upgrade_only) install/update
+/// miTEA-HiRes directly into it.
+#[tauri::command]
+fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) -> Res<String> {
+    let venv_py = python::managed_venv_python(&state.app_data).to_string_lossy().to_string();
+    let venv_dir = state.app_data.join("python-env").to_string_lossy().to_string();
+    let target_py = if upgrade_only { base_python.clone() } else { venv_py };
+    let mut steps = vec![];
+    if !upgrade_only {
+        steps.push(step("Create Python environment", base_python.clone(), &["-m", "venv", "--clear", &venv_dir], &[]));
+    }
+    steps.push(step("Upgrade pip", target_py.clone(), &["-m", "pip", "install", "--upgrade", "pip"], &[]));
+    let mut args = vec!["-m".to_string(), "pip".into(), "install".into(), "--upgrade".into()];
+    if let Some(w) = wheels_dir(&app) {
+        args.extend(["--find-links".into(), w.to_string_lossy().to_string()]);
+    }
+    args.extend(["mitea-hires".into(), "xlmhg".into(), SETUPTOOLS_PIN.into()]);
+    steps.push(Step { label: "Install / update miTEA-HiRes".into(), prog: target_py.clone(), args, env: vec![] });
+    Ok(run_setup(app, &state, steps, target_py))
+}
+
+#[tauri::command]
+fn has_uv() -> bool {
+    find_uv().is_some()
 }
 
 // ------------------------------------------------------------------ projects
@@ -645,6 +736,8 @@ pub fn run() {
             detect_pythons,
             get_env,
             setup_env,
+            auto_setup,
+            has_uv,
             list_projects,
             create_project,
             update_project,

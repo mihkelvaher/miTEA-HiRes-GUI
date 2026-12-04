@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "fetch-uv": "node scripts/fetch-uv.mjs",
+    "build-wheels": "uv run --no-project --python 3.10 --with \"cython<3\" --with numpy==1.23.0 --with \"setuptools<81\" --with wheel --with pip python scripts/build_xlmhg_wheel.py"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

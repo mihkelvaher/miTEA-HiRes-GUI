@@ -11,14 +11,19 @@ Run microRNA activity analysis without the command line.
 
 ## Develop
 
-Prerequisites: Node 20+, pnpm, Rust (stable), plus the [Tauri system prerequisites](https://tauri.app/start/prerequisites/).
+Prerequisites: Node 20+, pnpm, Rust (stable), [uv](https://docs.astral.sh/uv/), a C compiler (only to build
+the xlmhg wheel), plus the [Tauri system prerequisites](https://tauri.app/start/prerequisites/).
 
 ```bash
 pnpm install
+pnpm fetch-uv        # downloads the pinned uv binary the app bundles (src-tauri/binaries/)
+pnpm build-wheels    # builds a working xlmhg wheel for this platform (src-tauri/resources/wheels/)
 pnpm tauri dev
 ```
 
-Build installers (`.dmg`/`.app` on macOS, `.msi`/`.exe` on Windows; each built on its own OS):
+Build installers (`.dmg`/`.app` on macOS, `.msi`/`.exe` on Windows; each built on its own OS, after the
+two commands above). The GitHub Actions workflow `.github/workflows/build.yml` does this for Apple Silicon,
+Intel Mac and Windows; pushing a `v*` tag creates a draft release.
 
 ```bash
 pnpm tauri build
@@ -30,11 +35,12 @@ Backend unit tests (input inspection, validation, progress parsing):
 cd src-tauri && cargo test
 ```
 
-## Runtime requirement
+## End-user setup
 
-miTEA-HiRes needs **Python 3.8–3.11**, because it pins numpy 1.23 and pandas 1.5.2. On first launch the
-Settings dialog lists detected interpreters. It can create a private environment from one of them and
-install `mitea-hires` into it.
+Nothing to install beforehand. On first launch, **Set up automatically** uses the bundled `uv` to download
+a standalone Python 3.10 and install the pinned `mitea-hires` plus the bundled, working xlmhg wheel. All of it
+goes into the app's own data folder, and an internet connection is needed once. An existing Python 3.8–3.10
+can be used instead under *Advanced*.
 
 ## Workspace layout
 

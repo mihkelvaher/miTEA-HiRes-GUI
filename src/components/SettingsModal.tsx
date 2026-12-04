@@ -12,9 +12,12 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
   const [probe, setProbe] = useState<PythonEnv | null>(env);
   const [busy, setBusy] = useState<string | null>(null);
   const [info, setInfo] = useState<{ managedPython: string; os: string } | null>(null);
+  const [uv, setUv] = useState(true);
+  const [advanced, setAdvanced] = useState(false);
 
   useEffect(() => {
     api.pathInfo().then(setInfo);
+    api.hasUv().then(setUv);
     detect();
     const un = listen<{ ok: boolean; python: string }>("setup-finished", async ({ payload }) => {
       setBusy(null);
@@ -52,19 +55,23 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
     try { onSaved(await api.setSettings(s)); onClose(); } catch (e) { toast(errMsg(e), "error"); }
   }
 
+  async function autoSetup() {
+    setBusy("Setting up: downloading Python 3.10 and installing miTEA-HiRes. This takes a few minutes the first time…");
+    try { await api.autoSetup(); } catch (e) { setBusy(null); toast(errMsg(e), "error"); }
+  }
+
   async function setup(upgradeOnly: boolean) {
     const base = s.pythonPath;
-    if (!base) { toast("Pick a base Python 3.8–3.11 first", "warn"); return; }
+    if (!base) { toast("Pick a base Python 3.8–3.10 first", "warn"); return; }
     const sel = found?.find((x) => x.path === base);
     if (!upgradeOnly && sel && !sel.versionOk) {
-      if (!confirm(`Python ${sel.version} is outside 3.8–3.11; miTEA-HiRes' pinned numpy/pandas will likely fail to install. Continue?`)) return;
+      if (!confirm(`Python ${sel.version} is outside 3.8–3.10; miTEA-HiRes' pinned numpy/pandas will likely fail to install. Continue?`)) return;
     }
     setBusy(upgradeOnly ? "Updating miTEA-HiRes…" : "Creating environment and installing miTEA-HiRes (several minutes)…");
     try { await api.setupEnv(base, upgradeOnly); } catch (e) { setBusy(null); toast(errMsg(e), "error"); }
   }
 
   const selected = found?.find((x) => x.path === s.pythonPath) ?? (probe?.path === s.pythonPath ? probe : null);
-  const baseCandidates = (found ?? []).filter((p) => !p.managed);
 
   return (
     <div className="modal-bg" onClick={onClose}>
@@ -85,14 +92,34 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
         </section>
 
         <section>
-          <h4>Python environment <button className="link" onClick={detect}>re-scan</button></h4>
-          <p className="muted small">miTEA-HiRes needs Python 3.8–3.11. The app can create its own environment
-            {info ? <> at <code>{info.managedPython}</code></> : null} so nothing else on your system is touched.</p>
+          <h4>Analysis engine</h4>
+          {selected && selected.miteaVersion && selected.xlmhgCompiled && !selected.error ? (
+            <p className="ok-box">✓ Ready — miTEA-HiRes {selected.miteaVersion} on Python {selected.version} · {selected.cpuCount} CPUs
+              {selected.managed && <span className="muted small"> (private app environment)</span>}</p>
+          ) : (
+            <p className="small">The app installs everything it needs (Python and miTEA-HiRes) in its own folder.
+              Nothing else on your computer is changed. An internet connection is needed once.</p>
+          )}
+          <div className="row">
+            <button className="primary big" onClick={autoSetup} disabled={!!busy || !uv}>
+              {selected?.managed && selected.miteaVersion ? "Reinstall automatically" : "Set up automatically"}
+            </button>
+            {!uv && <span className="warn small">This build is missing its installer tool; use Advanced below.</span>}
+          </div>
+          {busy && <p className="busy">{busy} Each step is shown in the command log.</p>}
+          {selected && selected.miteaVersion && !selected.xlmhgCompiled && (
+            <p className="err small">This environment is missing xlmhg's compiled extension and runs will crash. Use “Set up automatically”.</p>
+          )}
+
+          <button className="link" onClick={() => setAdvanced((a) => !a)}>{advanced ? "▾" : "▸"} Advanced: use an existing Python</button>
+          {advanced && (<div className="advanced">
+          <p className="muted small">miTEA-HiRes needs Python 3.8–3.10 (it pins numpy 1.23.0). <button className="link" onClick={detect}>re-scan</button>
+            {info ? <> App environment: <code>{info.managedPython}</code></> : null}</p>
           {found === null ? <p className="muted">Scanning for Python installations…</p> : (
             <table className="pytable">
               <thead><tr><th /><th>Interpreter</th><th>Python</th><th>miTEA-HiRes</th></tr></thead>
               <tbody>
-                {found.length === 0 && <tr><td colSpan={4} className="muted">No Python found. Install Python 3.11 from python.org or Miniforge, then re-scan.</td></tr>}
+                {found.length === 0 && <tr><td colSpan={4} className="muted">No Python found.</td></tr>}
                 {found.map((p) => (
                   <tr key={p.path} className={p.path === s.pythonPath ? "sel" : ""} onClick={() => choose(p.path)}>
                     <td><input type="radio" readOnly checked={p.path === s.pythonPath} /></td>
@@ -107,23 +134,19 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
           <div className="row">
             <button onClick={pickPython}>Browse for interpreter…</button>
             <button onClick={() => setup(false)} disabled={!!busy || !s.pythonPath || !!selected?.managed}
-              title="Creates a private venv from the selected interpreter and pip-installs mitea-hires">
+              title="Creates the private venv from the selected interpreter and pip-installs mitea-hires">
               Create app environment from selected
             </button>
             <button onClick={() => setup(true)} disabled={!!busy || !s.pythonPath}>Install / update miTEA-HiRes in selected</button>
           </div>
-          {busy && <p className="busy">{busy} Progress is in the command log.</p>}
           {selected && (
             <p className="small">
               Selected: Python {selected.version} · numpy {selected.numpy ?? "—"} · pandas {selected.pandas ?? "—"} ·
-              {" "}{selected.cpuCount} CPUs · miTEA-HiRes {selected.miteaVersion ?? <b className="err">not installed</b>}
-              {!selected.versionOk && <><br /><span className="warn">This Python version is outside 3.8–3.11.</span></>}
-              {selected.miteaVersion && !selected.xlmhgCompiled && <><br /><span className="err">xlmhg C extension missing — runs will crash. Click “Install / update miTEA-HiRes” to rebuild it (needs Xcode Command Line Tools on macOS / MSVC Build Tools on Windows).</span></>}
+              {" "}miTEA-HiRes {selected.miteaVersion ?? <b className="err">not installed</b>}
+              {!selected.versionOk && <><br /><span className="warn">This Python version is outside 3.8–3.10.</span></>}
             </p>
           )}
-          {baseCandidates.length > 0 && !found?.some((p) => p.miteaVersion) && (
-            <p className="small muted">Tip: select a Python 3.8–3.11 above, then “Create app environment”.</p>
-          )}
+          </div>)}
         </section>
 
         <div className="row end">

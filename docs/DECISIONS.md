@@ -12,15 +12,15 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 
 | # | Decision | Default today | Options / notes |
 |---|----------|---------------|-----------------|
-| D1 | **How Python is provided** | 🟡 Detect existing interpreters, or create an app-managed venv (`<appdata>/python-env`) from a Python 3.8–3.11 the user already has, then `pip install mitea-hires`. | (a) as today. (b) Bundle a relocatable Python, e.g. python-build-standalone, plus pre-built wheels: works offline with no prerequisites, but adds ~150–250 MB per OS/arch and needs signing. (c) Use `uv` to fetch Python 3.11 on demand: small app, but it needs network access. **Recommendation:** (c) if network access is acceptable, otherwise (b). Today a user with no Python 3.8–3.11 is stuck. |
+| D1 | **How Python is provided** | ✅ Decided: the app bundles `uv` (pinned 0.13.13, checksum-verified at build time). **Set up automatically** downloads a standalone Python 3.10 into the app data folder, creates a private venv, and installs `mitea-hires==0.0.19` plus our prebuilt xlmhg wheel. Users need nothing pre-installed, only internet access once. An existing Python can still be used under *Advanced*. | Still open: a fully offline installer (bundle Python and all wheels, ~250 MB), and Windows on ARM (no wheel built; x64 emulation is untested). |
 | D2 | **Copy vs reference dropped data** | 🟡 Copy into the project by default. A checkbox switches to reference-in-place. | Copying protects originals: upstream unzips `.gz` files and writes `<dataset>.pkl` into the data folder. It also doubles disk usage, and Visium plus raw matrices can be many GB. Alternatives: hard-links (same volume only, and Windows needs NTFS), or a per-run staging folder made of symlinks (on Windows, symlinks need Developer Mode). |
 | D3 | **Workspace location** | 🟡 `~/Documents/miTEA-HiRes` (changeable). | On Windows, Documents is often OneDrive-synced, so multi-GB results would get uploaded. A non-synced default may be better. Detecting OneDrive or iCloud paths and warning about them is not done yet. |
 | D4 | **Concurrency** | 🟡 One run at a time, in a global FIFO queue. | Upstream already uses every CPU by default. Possible option: allow N parallel runs when `cpus` is set. |
 | D5 | **Deleting things** | 🟡 Removing an input deletes its *copied* data after a confirm. No UI exists to delete projects or runs. | Should deletes go to the OS trash instead (the `trash` crate)? Do we need run deletion and a disk-usage view? |
 | D6 | **Recipe scope** | 🟡 Global, in `<workspace>/recipes`, exportable as JSON. | Should recipes also be per-project, or shareable via a team folder? Today a recipe stores every flag except data path, dataset name and results path, and records its data type and miTEA version to warn on mismatch. |
 | D7 | **What “rerun” means** | 🟡 “Reuse” loads the params and input into the form. Nothing re-runs automatically. | One-click exact rerun? It would need the cached `.pkl` handling described in G1. |
-| D8 | **Code signing / notarization** | 🟡 None. | macOS Gatekeeper blocks unsigned apps, which needs an Apple Developer ID and notarization. Windows SmartScreen warns, which needs an OV/EV certificate. Both are needed before handing the app to non-technical users. |
-| D9 | **Auto-update of the app / of miTEA-HiRes** | 🟡 A manual “Install / update miTEA-HiRes” button. | Should we pin a known-good miTEA-HiRes version instead of the latest? Upstream changes could break validations that mirror its file rules. |
+| D8 | **Code signing / notarization** | 🟡 None. The CI workflow builds unsigned installers. | macOS Gatekeeper blocks unsigned apps, which needs an Apple Developer ID and notarization. Windows SmartScreen warns, which needs an OV/EV certificate. Both are needed before handing the app to non-technical users. |
+| D9 | **Auto-update of the app / of miTEA-HiRes** | 🟡 Automatic setup pins `mitea-hires==0.0.19`, the version the validations were written against. *Advanced → Install / update* installs the latest. | Bump the pin deliberately after re-running the e2e test. App self-update (Tauri updater) is not set up. |
 | D10 | **Upstream fixes vs GUI workarounds** | 🟡 Workarounds only. | Several gotchas below are easy upstream PRs: the full miR-list species check, `is not` string comparisons, the substring populations, and a `--no_cache` flag. Worth proposing them to the maintainers. |
 | D11 | **Telemetry / crash reports** | 🟡 None. | Probably keep it that way, since this is research data. |
 | D12 | **Result viewing in-app** | 🟡 Opens the HTML report and the results folder with OS apps. | Could embed the report and figures in the app. |
@@ -53,7 +53,7 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 - **G19 ⚠️ `data_type is not 'spatial'`** uses identity instead of equality upstream. It works thanks to string interning, but is fragile (D10).
 
 ### Environment / process
-- **G20 ✅ numpy 1.23 / pandas 1.5.2 pins** mean Python 3.8–3.11 only. Newer Python versions are flagged. Apple Silicon needs Python ≥3.9 to get wheels.
+- **G20 ✅ `numpy==1.23` means exactly 1.23.0**, which has wheels only for Python 3.8–3.10; on 3.11 numpy would have to compile from source. Automatic setup uses 3.10, and other versions are flagged.
 - **G21 ✅ macOS GUI apps don't inherit the shell `PATH`**, so `python3` from conda or pyenv is not found. The app scans conda, pyenv, Homebrew and python.org locations explicitly.
 - **G22 ✅ Windows Store `python.exe` stubs** (`WindowsApps`) open the Store and are skipped. `CREATE_NO_WINDOW` prevents console windows from popping up.
 - **G23 ✅ User site-packages leaking in.** The app sets `PYTHONNOUSERSITE=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1` and `MPLBACKEND=Agg`.
@@ -70,12 +70,14 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 - **G32 ✅ xlmhg is broken out of the box.** `pip install mitea-hires` builds xlmhg 2.5.4 from sdist, and its bundled C file (generated by an old Cython) no longer compiles. pip silently falls back to pure Python, which then crashes with `get_xlmhg_stat() takes from 3 to 4 positional arguments but 6 were given`. *App:* the probe checks for `xlmhg.mhg_cython`, runs are blocked until it is present, and environment setup includes a step that regenerates the C file with Cython <3 and rebuilds it. **This needs a C compiler** (Xcode CLT on macOS; on Windows, *MSVC Build Tools*, a ~6 GB install most users won't have). That makes D1 more pressing: ship pre-built xlmhg wheels per platform, or get xlmhg/upstream to publish them.
 - **G33 ✅ tqdm progress counts cells/spots**, not microRNAs. The UI label says so.
 - **G34 ✅ Confirmed:** `<dataset>.pkl` is written into the input folder after a preprocessed run (see G1). Output figures live in a folder named `activity maps`, with a space in the name.
+- **G36 ✅ xlmhg imports `pkg_resources`**, which setuptools ≥ 81 removed, and fresh venvs get the newest setuptools. Setup pins `setuptools<81`, and the environment probe imports xlmhg for real so this is caught.
+- **G37 ✅ The xlmhg C-extension problem (G32) is solved for users by prebuilt wheels.** CI builds them per platform (`scripts/build_xlmhg_wheel.py`) and the app bundles them. Rebuilding with a compiler is only a fallback, for platforms without a wheel.
 - **G35 ✅ Dev-only:** the default Tauri template port 1420 collided with another local Tauri project, which loaded this frontend against its own backend and failed with "Command … not found". Dev port is now 1437.
 
 ---
 
 ## 3. Not built yet (candidate next steps)
-- One-click environment provisioning without a pre-installed Python or a C compiler (D1, G32).
+- Offline installer variant (D1).
 - Disk-space and RAM checks (G11, G12).
 - Auto-rename fixes for 10X naming (G5).
 - Deleting runs and projects, and disk usage per project (D5).

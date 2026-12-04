@@ -33,8 +33,10 @@ try:
 except Exception as e:
     out["mitea_error"] = str(e)
 try:
-    import importlib.util as iu
-    out["xlmhg_c"] = iu.find_spec("xlmhg.mhg_cython") is not None
+    import warnings
+    warnings.simplefilter("ignore")
+    import xlmhg.mhg_cython  # also fails if pkg_resources (setuptools<81) is missing
+    out["xlmhg_c"] = True
 except Exception:
     out["xlmhg_c"] = False
 print("__MITEA_PROBE__" + json.dumps(out))
@@ -108,7 +110,7 @@ pub fn probe(python: &str, app_data: &Path) -> PythonEnv {
             let mut it = ver.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
             Some((it.next()?, it.next()?))
         })
-        .map(|(maj, min)| maj == 3 && (8..=11).contains(&min))
+        .map(|(maj, min)| maj == 3 && (8..=10).contains(&min))
         .unwrap_or(false);
     env
 }
@@ -191,7 +193,7 @@ except Exception:
 def run(args):
     print("$ " + " ".join(args), flush=True)
     subprocess.check_call(args)
-run(pip + ["install", "cython<3", "setuptools", "wheel"])
+run(pip + ["install", "cython<3", "setuptools<81", "wheel"])
 tmp = tempfile.mkdtemp(prefix="xlmhg-")
 run(pip + ["download", "--no-deps", "--no-binary", ":all:", "xlmhg==" + ver, "-d", tmp])
 tar = glob.glob(os.path.join(tmp, "xlmhg-*.tar.gz"))[0]
