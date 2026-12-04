@@ -586,6 +586,11 @@ fn reveal_path(path: String) -> Res<()> {
 }
 
 #[tauri::command]
+fn project_dir(state: S, project_id: String) -> String {
+    state.store().project_dir(&project_id).to_string_lossy().into()
+}
+
+#[tauri::command]
 fn path_info(state: S) -> serde_json::Value {
     let s = state.settings.lock().unwrap();
     serde_json::json!({
@@ -659,6 +664,7 @@ pub fn run() {
             open_path,
             reveal_path,
             path_info,
+            project_dir,
         ])
         .on_window_event(|window, event| {
             // Do not leave orphaned compute processes behind when the window closes.
