@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { askConfirm, askFields, askText } from "./Dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -12,7 +13,7 @@ import { toast } from "./Toast";
 
 interface Props {
   project: Project; settings: Settings; env: PythonEnv | null; recipes: Recipe[];
-  onRecipesChanged: () => void; recipeToApply: Recipe | null; onRecipeApplied: () => void;
+  onRecipesChanged: () => Promise<void> | void; recipeToApply: Recipe | null; onRecipeApplied: () => void;
   onProjectChanged: () => void;
 }
 
@@ -86,7 +87,8 @@ export default function ProjectView(props: Props) {
     setAdding(copyMode ? "Copying data into project…" : "Inspecting…");
     try {
       const added = await api.addInputs(project.id, paths, copyMode);
-      setSelected(added.map((a) => a.id));
+      // Pre-select only inputs that can run; a broken one would block the Run button at once.
+      setSelected(added.filter((a) => !a.summary.issues.some((i) => i.level === "error")).map((a) => a.id));
       const errs = added.flatMap((a) => a.summary.issues.filter((i) => i.level === "error"));
       toast(`Added ${added.length} input set${added.length > 1 ? "s" : ""}${errs.length ? ` — ${errs.length} problem(s) found` : ""}`,
         errs.length ? "warn" : "ok");
@@ -153,7 +155,7 @@ export default function ProjectView(props: Props) {
   async function startRuns() {
     if (!selectedInputs.length || starting) return;
     const mixed = new Set(selectedInputs.map((i) => i.summary.dataType)).size > 1;
-    if (mixed && !confirm("The selection mixes single-cell and spatial data. Type-specific settings only apply where relevant. Continue?")) return;
+    if (mixed && !(await askConfirm("The selection mixes single-cell and spatial data. Type-specific settings only apply where relevant.", { okLabel: "Run anyway" }))) return;
     setStarting(true);
     try {
       const created = await api.startRuns(project.id,
@@ -166,49 +168,64 @@ export default function ProjectView(props: Props) {
 
   async function saveRecipe(asNew: boolean) {
     if (Object.keys(badFields).length) { toast(`Fix the highlighted number field first: ${Object.values(badFields)[0]}`, "error"); return; }
+    const named = asNew || !recipe;
     let name = recipe?.name ?? "";
-    let description = recipe?.description ?? "";
-    if (asNew || !recipe) {
-      const n = prompt("Recipe name", recipe ? `${recipe.name} (copy)` : "");
-      if (n === null) return;
-      if (!n.trim()) { toast("Recipe name is required.", "error"); return; }
-      name = n;
-      const d = prompt("Short description (optional)", "");
-      if (d === null) return;
-      description = d;
-    }
+    let description = named ? "" : recipe?.description ?? "";
+    if (named) name = recipe ? `${recipe.name} (copy)` : "";
+    let problem: string | undefined;
     const types = [...new Set(selectedInputs.map((i) => i.summary.dataType))];
-    try {
-      const saved = await api.saveRecipe({
-        id: asNew || !recipe ? "" : recipe.id, name, description, params: normParams(params),
-        dataType: types.length === 1 ? types[0] : recipe?.dataType ?? null,
-        miteaVersion: env?.miteaVersion ?? null, created: recipe?.created ?? "", updated: "", schema: 1,
-      });
-      setRecipe(saved);
-      props.onRecipesChanged();
-      toast(`Recipe "${saved.name}" saved`, "ok");
-    } catch (e) { toast(errMsg(e), "error"); }
+    // Ask again with the error shown (and the typed text kept) until it saves or is cancelled.
+    for (;;) {
+      if (named) {
+        const r = await askFields("Save recipe", [
+          { label: "Name", value: name, required: true, maxLength: 100 },
+          { label: "Short description", value: description, maxLength: 300 },
+        ], { okLabel: "Save recipe", error: problem });
+        if (!r) return;
+        [name, description] = r;
+      }
+      try {
+        const saved = await api.saveRecipe({
+          id: named ? "" : recipe!.id, name, description, params: normParams(params),
+          dataType: types.length === 1 ? types[0] : recipe?.dataType ?? null,
+          miteaVersion: env?.miteaVersion ?? null, created: named ? "" : recipe!.created, updated: "", schema: 1,
+        });
+        // Reload the list first: selecting a recipe the list does not have yet would be undone
+        // by the "recipe was deleted" check above.
+        await props.onRecipesChanged();
+        setRecipe(saved);
+        toast(`Recipe "${saved.name}" saved`, "ok");
+        return;
+      } catch (e) {
+        if (!named) { toast(errMsg(e), "error"); return; }
+        problem = errMsg(e);
+      }
+    }
   }
 
   async function removeInput(i: InputSet) {
     const msg = i.mode === "copied"
       ? `Remove "${i.name}" and permanently delete its copied data (${humanBytes(i.summary.totalBytes)}) from the project? Your original files are not touched. Runs and outputs are kept.`
       : `Remove "${i.name}" from the project? The referenced folder on disk is not touched.`;
-    if (!confirm(msg)) return;
+    if (!(await askConfirm(msg, { title: "Remove input", okLabel: "Remove", danger: true }))) return;
     try { await api.removeInput(project.id, i.id); setSelected((s) => s.filter((x) => x !== i.id)); refreshInputs(); }
     catch (e) { toast(errMsg(e), "error"); }
   }
 
   async function renameInput(i: InputSet) {
-    const n = prompt("Input name", i.name);
-    if (n === null || n === i.name) return;
-    try { await api.renameInput(project.id, i.id, n); refreshInputs(); } catch (e) { toast(errMsg(e), "error"); }
+    const old = i.name;
+    const n = await askText("Rename input", old, {
+      okLabel: "Rename", maxLength: 100, apply: (v) => v === old ? Promise.resolve() : api.renameInput(project.id, i.id, v),
+    });
+    if (n !== null && n !== old) refreshInputs();
   }
 
   async function renameProject() {
-    const n = prompt("Project name", project.name);
-    if (n === null || n === project.name) return;
-    try { await api.updateProject({ ...project, name: n }); props.onProjectChanged(); } catch (e) { toast(errMsg(e), "error"); }
+    const old = project.name;
+    const n = await askText("Rename project", old, {
+      okLabel: "Rename", maxLength: 100, apply: (v) => v === old ? Promise.resolve() : api.updateProject({ ...project, name: v }),
+    });
+    if (n !== null && n !== old) props.onProjectChanged();
   }
 
   function rerun(r: RunRecord) {
@@ -335,9 +352,11 @@ export default function ProjectView(props: Props) {
         <RunForm key={formKey} params={params} onChange={setParams} inputs={selectedInputs} issues={issues} env={env}
           onInvalid={onInvalid} />
 
-        <div className="row end">
+        <div className="row end run-bar">
           {selectedInputs.length === 0 && <span className="muted small">Select inputs above to run.</span>}
-          {errorCount > 0 && selectedInputs.length > 0 && <span className="err small">{errorCount} problem(s) must be fixed before running</span>}
+          {errorCount > 0 && selectedInputs.length > 0 && <button className="link err small" title="Show the first problem"
+            onClick={() => document.querySelector(".card .issues li.error, input.invalid")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+            {errorCount} problem(s) must be fixed before running</button>}
           <button className="primary" disabled={!selectedInputs.length || errorCount > 0 || starting} onClick={startRuns}>
             Run{selectedInputs.length > 1 ? ` on ${selectedInputs.length} inputs` : ""}{recipe && !recipeModified ? ` with “${recipe.name}”` : ""}
           </button>

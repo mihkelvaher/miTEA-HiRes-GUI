@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { askConfirm } from "./Dialog";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, EnvStatus, errMsg, PythonEnv, Settings } from "../api";
 import { toast } from "./Toast";
@@ -51,7 +52,7 @@ export default function SettingsModal({ settings, engine, env, onClose, onSaved,
     try {
       const probed = await api.probePython(path);
       if (probed.error) throw new Error(`This does not run as Python: ${probed.error}`);
-      if (!probed.versionOk && !confirm(`Python ${probed.version} is outside 3.8–3.10; installing miTEA-HiRes will probably fail. Continue?`)) return;
+      if (!probed.versionOk && !(await askConfirm(`Python ${probed.version} is outside 3.8–3.10; installing miTEA-HiRes will probably fail.`, { okLabel: "Install anyway" }))) return;
       await api.setupEnv(probed.path, true);
       setPyMsg({ ok: true, text: "Installing… progress is in the command log. It is selected automatically when done." });
       onEngineChanged();

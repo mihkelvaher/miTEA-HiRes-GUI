@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { askConfirm } from "./Dialog";
 import { api, duration, errMsg, PythonEnv, RunRecord } from "../api";
 import { toast } from "./Toast";
 
@@ -11,6 +12,8 @@ export default function RunsList({ runs, progress, projectId, onRerun, env }: Pr
   const [logFor, setLogFor] = useState<RunRecord | null>(null);
   const [stopping, setStopping] = useState<Record<string, boolean>>({});
   const [, tick] = useState(0);
+  const latest = useRef(runs);
+  latest.current = runs;
   useEffect(() => {
     if (!runs.some((r) => r.status === "running")) return;
     const t = setInterval(() => tick((x) => x + 1), 1000);
@@ -20,7 +23,10 @@ export default function RunsList({ runs, progress, projectId, onRerun, env }: Pr
   const join = (dir: string, rel: string) => `${dir}${dir.includes("\\") ? "\\" : "/"}${rel.replace(/\//g, dir.includes("\\") ? "\\" : "/")}`;
 
   async function cancel(r: RunRecord) {
-    if (r.status === "running" && !confirm(`Stop "${r.datasetName}"? Partial results stay in its output folder.`)) return;
+    if (r.status === "running" && !(await askConfirm(`Stop "${r.datasetName}"? Partial results stay in its output folder.`, { title: "Stop run", okLabel: "Stop", danger: true }))) return;
+    // It may have finished while the question was open.
+    const now = latest.current.find((x) => x.id === r.id);
+    if (now && now.status !== "running" && now.status !== "queued") return;
     setStopping((s) => ({ ...s, [r.id]: true }));
     try { await api.cancelRun(projectId, r.id); }
     catch (e) { toast(errMsg(e), "error"); setStopping((s) => ({ ...s, [r.id]: false })); }

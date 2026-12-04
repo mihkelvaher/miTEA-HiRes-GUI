@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { DialogHost, askConfirm } from "./components/Dialog";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, EnvStatus, errMsg, Project, PythonEnv, Recipe, Settings } from "./api";
@@ -82,7 +83,7 @@ export default function App() {
   }
 
   async function deleteRecipe(r: Recipe) {
-    if (!confirm(`Delete recipe "${r.name}"? Runs that used it keep their own copy of the parameters.`)) return;
+    if (!(await askConfirm(`Delete recipe "${r.name}"? Runs that used it keep their own copy of the parameters.`, { title: "Delete recipe", okLabel: "Delete", danger: true }))) return;
     try { await api.deleteRecipe(r.id); refreshRecipes(); } catch (e) { toast(errMsg(e), "error"); }
   }
 
@@ -172,6 +173,7 @@ export default function App() {
           onEngineChanged={() => { refreshEnv(true); checkEngine(); }}
           onSaved={(s) => { setSettings(s); refreshProjects(); refreshRecipes(); }} />
       )}
+      <DialogHost />
       <Toasts />
     </div>
   );
