@@ -448,6 +448,19 @@ async fn use_python(state: S<'_>, path: Option<String>) -> Res<PythonEnv> {
     Ok(env)
 }
 
+/// Whether `file` lives inside `dir`, also when spelled with different letter case
+/// (Windows, macOS) or through a symlink. Only the parent folder is resolved: a venv's
+/// python is itself a symlink to the base interpreter outside the venv.
+fn is_inside(file: &Path, dir: &Path) -> bool {
+    if file.starts_with(dir) {
+        return true;
+    }
+    match (file.parent().and_then(|p| p.canonicalize().ok()), dir.canonicalize()) {
+        (Some(parent), Ok(dir)) => parent.starts_with(dir),
+        _ => false,
+    }
+}
+
 /// Advanced: create a venv from a given interpreter, or (upgrade_only) install/update
 /// miTEA-HiRes directly into it.
 #[tauri::command]
@@ -456,7 +469,7 @@ fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) 
     let venv_py = python::managed_venv_python(&state.app_data).to_string_lossy().to_string();
     let venv_root = state.app_data.join("python-env");
     let venv_dir = venv_root.to_string_lossy().to_string();
-    if !upgrade_only && Path::new(&base_python).starts_with(&venv_root) {
+    if !upgrade_only && is_inside(Path::new(&base_python), &venv_root) {
         return Err("The selected Python is the app environment itself; it cannot be rebuilt from itself. \
                     Pick another interpreter, or use “Set up automatically”.".into());
     }
@@ -711,14 +724,22 @@ fn remove_input(state: S, project_id: String, input_id: String) -> Res<()> {
     if store.list_runs(&project_id).iter().any(|r| r.input_id == input_id && active.contains(&r.id)) {
         return Err(format!("'{}' has a queued or running run. Stop it first, then remove the input.", i.name));
     }
-    if i.mode == "copied" {
-        let dir = PathBuf::from(&i.data_path);
-        // Safety: only ever delete inside this project's inputs folder.
-        if dir.starts_with(store.inputs_dir(&project_id)) && dir != store.inputs_dir(&project_id) {
-            std::fs::remove_dir_all(&dir).map_err(e)?;
-        }
+    if let Some(dir) = copied_data_dir(&store, &project_id, &i) {
+        std::fs::remove_dir_all(&dir).map_err(e)?;
     }
     std::fs::remove_file(store.input_meta(&project_id, &input_id)).map_err(e)
+}
+
+/// The folder add_inputs copied this input into, if it is exactly that folder
+/// (`inputs/<input id>`). Safety for deleting: `starts_with` alone accepted paths
+/// such as `inputs/../..` from an edited or damaged record, and `remove_dir_all`
+/// would then delete data outside the project.
+fn copied_data_dir(store: &Store, project_id: &str, i: &InputSet) -> Option<PathBuf> {
+    let dir = PathBuf::from(&i.data_path);
+    let expected = store.inputs_dir(project_id).join(&i.id);
+    let plain_id = !i.id.is_empty() && Path::new(&i.id).components().count() == 1
+        && matches!(Path::new(&i.id).components().next(), Some(std::path::Component::Normal(_)));
+    (i.mode == "copied" && plain_id && dir == expected).then_some(dir)
 }
 
 // ------------------------------------------------------------------ validation & runs
@@ -1232,6 +1253,51 @@ mod tests {
         fs::create_dir_all(venv.join("bin")).unwrap();
         fs::write(venv.join("bin/python3"), "").unwrap();
         assert_eq!(resolve_python(venv.to_str().unwrap()).unwrap(), venv.join("bin/python3").to_string_lossy());
+    }
+
+    #[test]
+    fn only_the_inputs_own_copy_is_deleted() {
+        let d = tmpdir("rm");
+        let store = Store::new(&d);
+        let mut i = input_from(&[]);
+        i.id = "abc".into();
+        i.data_path = store.inputs_dir("p").join("abc").to_string_lossy().into();
+        assert!(copied_data_dir(&store, "p", &i).is_some());
+        // Escapes via '..' passed the old starts_with check.
+        i.data_path = store.inputs_dir("p").join("abc").join("..").join("..").to_string_lossy().into();
+        assert!(copied_data_dir(&store, "p", &i).is_none());
+        i.data_path = store.inputs_dir("p").join("..").to_string_lossy().into();
+        assert!(copied_data_dir(&store, "p", &i).is_none());
+        i.id = "..".into();
+        i.data_path = store.inputs_dir("p").join("..").to_string_lossy().into();
+        assert!(copied_data_dir(&store, "p", &i).is_none());
+        i.id = "abc".into();
+        i.data_path = "/".into();
+        assert!(copied_data_dir(&store, "p", &i).is_none());
+        // Referenced data is never deleted.
+        i.data_path = store.inputs_dir("p").join("abc").to_string_lossy().into();
+        i.mode = "referenced".into();
+        assert!(copied_data_dir(&store, "p", &i).is_none());
+    }
+
+    #[test]
+    fn app_env_is_recognised_however_it_is_spelled() {
+        let d = tmpdir("selfvenv");
+        let venv = d.join("python-env");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("bin/python"), "").unwrap();
+        assert!(is_inside(&venv.join("bin/python"), &venv));
+        assert!(!is_inside(&d.join("other/bin/python"), &venv));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&venv, d.join("link")).unwrap();
+            assert!(is_inside(&d.join("link/bin/python"), &venv));
+        }
+        // Case-insensitive file systems (the macOS and Windows defaults).
+        let upper = d.join("PYTHON-ENV");
+        if upper.exists() {
+            assert!(is_inside(&upper.join("bin/python"), &venv));
+        }
     }
 
     #[test]
