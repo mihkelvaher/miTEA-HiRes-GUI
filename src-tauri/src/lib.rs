@@ -868,23 +868,8 @@ fn cancel_run(app: AppHandle, state: S, project_id: String, run_id: String) -> R
         let _ = app.emit("run-updated", &r);
         return Ok(());
     }
-    let pid = state.jobs.pids.lock().unwrap().get(&run_id).copied();
-    let current = state.jobs.current.lock().unwrap().as_deref() == Some(run_id.as_str());
-    match pid {
-        Some(pid) => {
-            state.jobs.cancelled.lock().unwrap().insert(run_id);
-            runner::kill_tree(pid);
-            Ok(())
-        }
-        // Taken off the queue but its process is not started yet (or just ended):
-        // the worker checks this flag before starting.
-        None if current => {
-            state.jobs.cancelled.lock().unwrap().insert(run_id);
-            Ok(())
-        }
-        // Already finished, or a second click on Stop: nothing left to do.
-        None => Ok(()),
-    }
+    runner::cancel_current(&state.jobs, &run_id);
+    Ok(())
 }
 
 #[tauri::command]

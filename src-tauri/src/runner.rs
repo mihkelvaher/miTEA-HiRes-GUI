@@ -78,17 +78,12 @@ pub fn log_command(app: &AppHandle, store: &Store, entry: &CommandEntry) {
 pub fn run_streaming(app: &AppHandle, jobs: &Arc<Jobs>, job_id: &str, mut cmd: Command, log: &Path) -> Res<Option<i32>> {
     python_env(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0); // so cancel can kill multiprocessing workers too
-    }
-    let mut child = cmd.spawn().map_err(|err| format!("failed to start: {err}"))?;
-    jobs.pids.lock().unwrap().insert(job_id.to_string(), child.id());
-
+    // Open the log before spawning: failing after the spawn would leave the process
+    // running with nobody waiting for it.
     let log = Arc::new(Mutex::new(
         std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(e)?,
     ));
+    let mut child = spawn_tracked(jobs, job_id, &mut cmd)?;
     let mut handles = vec![];
     for (stream, reader) in [
         ("stdout", Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>),
@@ -143,6 +138,38 @@ pub fn run_streaming(app: &AppHandle, jobs: &Arc<Jobs>, job_id: &str, mut cmd: C
     }
     jobs.pids.lock().unwrap().remove(job_id);
     Ok(status.code())
+}
+
+/// Spawn `cmd` in its own process group and register its pid under `job_id`.
+fn spawn_tracked(jobs: &Jobs, job_id: &str, cmd: &mut Command) -> Res<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // so cancel can kill multiprocessing workers too
+    }
+    let child = cmd.spawn().map_err(|err| format!("failed to start: {err}"))?;
+    jobs.pids.lock().unwrap().insert(job_id.to_string(), child.id());
+    // A Stop that came in after the worker's last check but before the pid was known
+    // found nothing to kill; honour it now. cancel_current sets the flag before it
+    // looks up the pid, so at least one of the two sees the other.
+    if jobs.cancelled.lock().unwrap().contains(job_id) {
+        kill_tree(child.id());
+    }
+    Ok(child)
+}
+
+/// Stop the run the worker has taken off the queue, whether or not its process has
+/// started yet. Returns false if `run_id` is not that run (already finished).
+pub fn cancel_current(jobs: &Jobs, run_id: &str) -> bool {
+    if jobs.current.lock().unwrap().as_deref() != Some(run_id) {
+        return false;
+    }
+    jobs.cancelled.lock().unwrap().insert(run_id.to_string());
+    let pid = jobs.pids.lock().unwrap().get(run_id).copied();
+    if let Some(pid) = pid {
+        kill_tree(pid);
+    }
+    true
 }
 
 /// Kill the whole process tree of a running job.
@@ -254,11 +281,22 @@ fn top_level_files(dir: &Path) -> HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Re-inspect an input's folder after a run. The record is read again rather than
+/// reusing the copy loaded when the run started: a rename made during a run that
+/// took hours must not be undone. A removed input is not brought back.
+fn refresh_input_summary(store: &Store, pid: &str, input_id: &str, data_dir: &Path) {
+    if let Ok(mut input) = store.get_input(pid, input_id) {
+        input.summary = crate::inspect::inspect(data_dir);
+        let _ = store.save_input(pid, &input);
+    }
+}
+
 /// Execute one queued run to completion.
 pub fn execute_run(app: &AppHandle, jobs: &Arc<Jobs>, store: &Store, python: &str, pid: &str, rid: &str) {
     let Ok(mut run) = store.get_run(pid, rid) else { return };
-    let Ok(mut input) = store.get_input(pid, &run.input_id) else {
+    let Ok(input) = store.get_input(pid, &run.input_id) else {
         run.status = "failed".into();
+        run.ended = Some(now());
         run.error_hint = Some("Input set no longer exists.".into());
         let _ = store.save_run(&run);
         let _ = app.emit("run-updated", &run);
@@ -335,8 +373,7 @@ pub fn execute_run(app: &AppHandle, jobs: &Arc<Jobs>, store: &Store, python: &st
             }
         }
     }
-    input.summary = crate::inspect::inspect(&data_dir);
-    let _ = store.save_input(pid, &input);
+    refresh_input_summary(store, pid, &input.id, &data_dir);
 
     let out_root = PathBuf::from(&run.results_dir);
     run.outputs = walk_files(&out_root)
@@ -407,6 +444,47 @@ mod tests {
             .contains("--sample_size=abc"));
         assert!(hint("", Some(137)).contains("out of memory"));
         assert_eq!(super::error_hint(&d.join("missing.log"), Some(1)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_before_the_process_starts_is_honoured() {
+        let jobs = super::Jobs::default();
+        *jobs.current.lock().unwrap() = Some("r".into());
+        // Stop arrives while the run is current but has no pid yet. It used to be
+        // dropped: the process started anyway and ran to completion.
+        assert!(super::cancel_current(&jobs, "r"));
+        assert!(!super::cancel_current(&jobs, "other"));
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let t = std::time::Instant::now();
+        let mut child = super::spawn_tracked(&jobs, "r", &mut cmd).unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rename_during_run_is_kept() {
+        let d = std::env::temp_dir().join(format!("mitea-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let store = crate::store::Store::new(&d);
+        store.ensure().unwrap();
+        let data = d.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("a.txt"), "\tc1\ng\t1\n").unwrap();
+        let input = crate::models::InputSet {
+            id: "i".into(), name: "old".into(), original_paths: vec![], mode: "copied".into(),
+            data_path: data.to_string_lossy().into(), added: String::new(),
+            summary: crate::inspect::inspect(std::path::Path::new("/nonexistent")),
+        };
+        store.save_input("p", &input).unwrap();
+        let mut renamed = input.clone();
+        renamed.name = "new".into();
+        store.save_input("p", &renamed).unwrap();
+        super::refresh_input_summary(&store, "p", "i", &data);
+        let got = store.get_input("p", "i").unwrap();
+        assert_eq!(got.name, "new");
+        assert_eq!(got.summary.format, "txt");
     }
 
     #[test]
