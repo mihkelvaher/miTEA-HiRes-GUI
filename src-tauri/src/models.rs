@@ -94,15 +94,14 @@ pub struct InputSet {
 }
 
 /// Every tunable flag of the CLI except the per-dataset ones (data_path, results_path).
+/// Missing fields (older or hand-written recipe files) take their defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RunParams {
     pub species: String,
     pub mir_figures: String,
-    #[serde(default)]
     pub mir_list: Vec<String>,
     /// Empty = 'Total' mode; exactly two = 'Comparative' mode.
-    #[serde(default)]
     pub populations: Vec<String>,
     pub preprocess: bool,
     pub sample_size: u32,
@@ -132,23 +131,32 @@ impl Default for RunParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recipe {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub description: String,
     pub params: RunParams,
     /// Data type the recipe was authored for; used to warn on mismatches.
+    #[serde(default)]
     pub data_type: Option<String>,
     /// miTEA-HiRes version the recipe was saved with.
+    #[serde(default)]
     pub mitea_version: Option<String>,
+    #[serde(default)]
     pub created: String,
+    #[serde(default)]
     pub updated: String,
     #[serde(default = "default_schema")]
     pub schema: u32,
 }
 
+/// Recipe file format version written by this build. Files with a higher number
+/// come from a newer app and are refused rather than half-read.
+pub const RECIPE_SCHEMA: u32 = 1;
+
 fn default_schema() -> u32 {
-    1
+    RECIPE_SCHEMA
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

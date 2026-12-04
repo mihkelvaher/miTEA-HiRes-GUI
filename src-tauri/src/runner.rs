@@ -25,6 +25,21 @@ pub struct Jobs {
     /// miTEA-HiRes already uses every CPU.
     pub queue: Mutex<VecDeque<(String, String)>>,
     pub wake: Condvar,
+    /// Run taken off the queue by the worker, from the moment it is popped until it
+    /// ends (it has no pid yet while its files are being prepared).
+    pub current: Mutex<Option<String>>,
+    /// Environment setup in progress (its job id). Setup and runs exclude each other:
+    /// setup recreates the interpreter that runs use.
+    pub setup: Mutex<Option<String>>,
+}
+
+impl Jobs {
+    /// Ids of runs that are queued or executing right now.
+    pub fn active_runs(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.queue.lock().unwrap().iter().map(|(_, r)| r.clone()).collect();
+        v.extend(self.current.lock().unwrap().clone());
+        v
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -165,7 +180,8 @@ pub fn mitea_args(input: &InputSet, dataset_name: &str, results_path: &Path, p: 
         format!("--species={}", p.species),
         format!("--miR_figures={}", p.mir_figures),
     ];
-    let mirs: Vec<&str> = p.mir_list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let mut seen = HashSet::new();
+    let mirs: Vec<&str> = p.mir_list.iter().map(|s| s.trim()).filter(|s| !s.is_empty() && seen.insert(*s)).collect();
     if !mirs.is_empty() {
         a.push(format!("--miR_list={}", mirs.join(",")));
     }
@@ -198,6 +214,12 @@ pub fn error_hint(log: &Path, exit: Option<i32>) -> Option<String> {
     let has = |s: &str| tail.iter().any(|l| l.contains(s));
     if let Some(l) = tail.iter().find(|l| l.contains("UsageError:")) {
         return Some(l.split("UsageError:").nth(1).unwrap_or(l).trim().to_string());
+    }
+    if let Some(l) = tail.iter().find(|l| l.contains("Flags parsing error:")) {
+        return Some(format!(
+            "miTEA-HiRes rejected a setting: {}",
+            l.split("Flags parsing error:").nth(1).unwrap_or(l).trim()
+        ));
     }
     if has("get_xlmhg_stat() takes") {
         return Some("xlmhg's C extension is missing. Settings → Python → “Install / update miTEA-HiRes” rebuilds it.".into());
@@ -242,6 +264,14 @@ pub fn execute_run(app: &AppHandle, jobs: &Arc<Jobs>, store: &Store, python: &st
         let _ = app.emit("run-updated", &run);
         return;
     };
+    // Cancelled between leaving the queue and starting the process.
+    if jobs.cancelled.lock().unwrap().remove(&run.id) {
+        run.status = "cancelled".into();
+        run.ended = Some(now());
+        let _ = store.save_run(&run);
+        let _ = app.emit("run-updated", &run);
+        return;
+    }
     run.status = "running".into();
     run.started = Some(now());
     let _ = store.save_run(&run);
@@ -276,10 +306,11 @@ pub fn execute_run(app: &AppHandle, jobs: &Arc<Jobs>, store: &Store, python: &st
     match result {
         Ok(code) => {
             run.exit_code = code;
-            run.status = if cancelled {
-                "cancelled".into()
-            } else if code == Some(0) {
+            // A Stop that arrives just as the process exits cleanly does not undo a success.
+            run.status = if code == Some(0) {
                 "succeeded".into()
+            } else if cancelled {
+                "cancelled".into()
             } else {
                 "failed".into()
             };
@@ -333,7 +364,9 @@ where
             while q.is_empty() {
                 q = jobs.wake.wait(q).unwrap();
             }
-            q.pop_front().unwrap()
+            let next = q.pop_front().unwrap();
+            *jobs.current.lock().unwrap() = Some(next.1.clone());
+            next
         };
         let (store, python) = ctx();
         match python {
@@ -348,11 +381,34 @@ where
                 }
             }
         }
+        *jobs.current.lock().unwrap() = None;
+        jobs.cancelled.lock().unwrap().remove(&rid);
     });
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hints_from_real_upstream_errors() {
+        let d = std::env::temp_dir().join(format!("mitea-hint-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("run.log");
+        let hint = |text: &str, code: Option<i32>| {
+            std::fs::write(&log, text).unwrap();
+            super::error_hint(&log, code).unwrap_or_default()
+        };
+        // Lines as written by miTEA-HiRes 0.0.19 (captured by calling the CLI with bad input).
+        assert_eq!(
+            hint("[21:37:18] Traceback (most recent call last):\n[21:37:18] mitea_hires.utils.UsageError: species is homo_sapiens but some of the microRNAs in the list do not belong to humans.\n", Some(1)),
+            "species is homo_sapiens but some of the microRNAs in the list do not belong to humans."
+        );
+        assert!(hint("[x] ValueError: Cannot take a larger sample than population when 'replace=False'\n", Some(1)).contains("Lower the sample size"));
+        assert!(hint("FATAL Flags parsing error: flag --sample_size=abc: invalid literal for int() with base 10: 'abc'\n", Some(1))
+            .contains("--sample_size=abc"));
+        assert!(hint("", Some(137)).contains("out of memory"));
+        assert_eq!(super::error_hint(&d.join("missing.log"), Some(1)), None);
+    }
+
     #[test]
     fn tqdm() {
         assert_eq!(super::parse_tqdm(" 45%|████▌     | 318/706 [00:12<00:15]"), Some(45.0));

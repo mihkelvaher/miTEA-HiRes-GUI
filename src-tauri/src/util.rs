@@ -80,11 +80,16 @@ pub fn dir_size(path: &Path) -> u64 {
     walk_files(path).iter().map(|(_, s)| *s).sum()
 }
 
-/// Recursively list files (path, size). Symlinks are followed only for files.
+/// Recursively list files (path, size). Symlinks are followed, but each real
+/// directory is visited once, so symlink loops cannot make this run forever.
 pub fn walk_files(root: &Path) -> Vec<(PathBuf, u64)> {
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if !seen.insert(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             let p = ent.path();
@@ -100,9 +105,21 @@ pub fn walk_files(root: &Path) -> Vec<(PathBuf, u64)> {
     out
 }
 
+/// Copy a folder recursively, skipping OS junk files. Symlinks are followed (the
+/// data behind them is copied), but a directory that is already being copied
+/// (a symlink loop) is skipped instead of recursing forever.
 pub fn copy_dir(src: &Path, dst: &Path) -> Res<()> {
+    copy_dir_inner(src, dst, &mut vec![])
+}
+
+fn copy_dir_inner(src: &Path, dst: &Path, stack: &mut Vec<PathBuf>) -> Res<()> {
+    let real = fs::canonicalize(src).map_err(|err| format!("{}: {err}", src.display()))?;
+    if stack.contains(&real) {
+        return Ok(());
+    }
+    stack.push(real);
     fs::create_dir_all(dst).map_err(e)?;
-    for ent in fs::read_dir(src).map_err(e)?.flatten() {
+    for ent in fs::read_dir(src).map_err(|err| format!("{}: {err}", src.display()))?.flatten() {
         let p = ent.path();
         let name = ent.file_name();
         if is_junk(&name.to_string_lossy()) {
@@ -110,11 +127,13 @@ pub fn copy_dir(src: &Path, dst: &Path) -> Res<()> {
         }
         let target = dst.join(&name);
         if p.is_dir() {
-            copy_dir(&p, &target)?;
-        } else {
+            copy_dir_inner(&p, &target, stack)?;
+        } else if p.is_file() {
             fs::copy(&p, &target).map_err(|err| format!("copy {}: {err}", p.display()))?;
         }
+        // Anything else (broken symlink, socket, ...) is skipped.
     }
+    stack.pop();
     Ok(())
 }
 
@@ -132,4 +151,46 @@ pub fn human_bytes(n: u64) -> String {
         i += 1;
     }
     format!("{v:.1} {}", units[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mitea-gui-util-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loops_terminate() {
+        let d = tmpdir("loop");
+        fs::create_dir_all(d.join("a/b")).unwrap();
+        fs::write(d.join("a/b/x.txt"), "hi").unwrap();
+        // Two loops, which would grow exponentially without loop detection.
+        std::os::unix::fs::symlink(&d, d.join("a/b/up")).unwrap();
+        std::os::unix::fs::symlink(d.join("a"), d.join("a/b/up2")).unwrap();
+        // Dangling link: skipped.
+        std::os::unix::fs::symlink(d.join("nope"), d.join("a/dangling")).unwrap();
+        let files = walk_files(&d);
+        assert_eq!(files.len(), 1);
+        let dst = tmpdir("loop-copy");
+        copy_dir(&d, &dst.join("c")).unwrap();
+        assert!(dst.join("c/a/b/x.txt").is_file());
+        assert_eq!(walk_files(&dst).len(), 1);
+    }
+
+    #[test]
+    fn copy_skips_junk() {
+        let d = tmpdir("junk");
+        fs::write(d.join(".DS_Store"), "x").unwrap();
+        fs::write(d.join("._a.txt"), "x").unwrap();
+        fs::write(d.join("a.txt"), "x").unwrap();
+        let dst = tmpdir("junk-copy");
+        copy_dir(&d, &dst.join("c")).unwrap();
+        assert_eq!(walk_files(&dst.join("c")).len(), 1);
+    }
 }

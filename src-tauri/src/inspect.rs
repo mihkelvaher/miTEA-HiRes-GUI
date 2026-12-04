@@ -35,15 +35,16 @@ fn first_line(path: &Path) -> Option<String> {
     Some(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// First tab-separated column of every line. `None` if the file cannot be read to the end
+/// (e.g. a corrupted .gz): a read error must not be skipped, because a broken decoder keeps
+/// returning errors and the loop would never end.
 fn first_column_values(path: &Path, limit: usize) -> Option<Vec<String>> {
     let r = open_maybe_gz(path).ok()?;
-    Some(
-        r.lines()
-            .take(limit)
-            .filter_map(|l| l.ok())
-            .map(|l| l.split('\t').next().unwrap_or("").to_string())
-            .collect(),
-    )
+    let mut out = vec![];
+    for l in r.lines().take(limit) {
+        out.push(l.ok()?.split('\t').next().unwrap_or("").to_string());
+    }
+    Some(out)
 }
 
 /// Base name with `.gz` stripped, plus its data extension (txt/tsv/mtx/pkl/csv...).
@@ -143,7 +144,12 @@ fn inspect_spatial(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue>) {
     let n_spots = barcodes.as_ref().and_then(|b| first_column_values(b, usize::MAX)).map(|v| v.len());
     match &barcodes {
         None => issues.push(Issue::err("input", "filtered_feature_bc_matrix/barcodes.tsv(.gz) is missing.")),
-        Some(_) => s.columns_per_matrix.push(("filtered_feature_bc_matrix".into(), n_spots)),
+        Some(_) => {
+            if n_spots.is_none() {
+                issues.push(Issue::err("input", "filtered_feature_bc_matrix/barcodes.tsv could not be read (corrupted .gz?)."));
+            }
+            s.columns_per_matrix.push(("filtered_feature_bc_matrix".into(), n_spots))
+        }
     }
     if root.join("raw_feature_bc_matrix").is_dir() {
         issues.push(Issue::info(
@@ -259,6 +265,8 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
         let msg = if nested_data {
             "No data files at the top level. miTEA-HiRes does not look into sub-folders: drop the \
              folder that directly contains the matrices."
+        } else if by_ext.keys().any(|k| ["zip", "tar", "tgz", "7z", "rar", "bz2", "xz"].contains(&k.as_str())) {
+            "Only an archive (.zip / .tar / ...) was found. Extract it first, then drop the extracted folder."
         } else {
             "No supported matrix found (.txt, .tsv, .mtx with _genes/_barcodes, or .pkl, optionally .gz)."
         };
@@ -300,6 +308,10 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
                 let name = p.file_name().unwrap().to_string_lossy().to_string();
                 let header = first_line(p);
                 let cols = header.as_ref().map(|h| h.split('\t').count().saturating_sub(1));
+                if header.is_none() {
+                    let what = if name.ends_with(".gz") { "not a valid .gz file or corrupted" } else { "not readable as text" };
+                    issues.push(Issue::err("input", format!("{name}: could not read the first line ({what}).")));
+                }
                 if let Some(h) = &header {
                     if !h.contains('\t') {
                         issues.push(Issue::err(
@@ -353,6 +365,8 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
                 let n = barcodes.as_ref().and_then(|b| first_column_values(b, usize::MAX)).map(|v| v.len());
                 if barcodes.is_none() {
                     issues.push(Issue::err("input", format!("{fname}: missing {prefix}_barcodes.tsv(.gz).")));
+                } else if n.is_none() {
+                    issues.push(Issue::err("input", format!("{prefix}_barcodes.tsv: could not be read (corrupted .gz?).")));
                 }
                 s.columns_per_matrix.push((fname, n));
             }
@@ -409,15 +423,22 @@ fn known_mirs(mitea_dir: &str, species: &str) -> Option<HashSet<String>> {
     let header = lines.next()?.ok()?;
     let idx = header.split(',').position(|h| h == "miRNA")?;
     let set: HashSet<String> = lines
-        .filter_map(|l| l.ok())
+        .map_while(Result::ok)
         .filter_map(|l| l.split(',').nth(idx).map(|s| s.to_string()))
         .collect();
     cache.insert(species.to_string(), set.clone());
     Some(set)
 }
 
+/// Names Windows refuses as file or folder names, with or without an extension.
+const WINDOWS_RESERVED: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 pub fn validate_dataset_name(name: &str) -> Vec<Issue> {
     let mut v = vec![];
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     if name.trim().is_empty() {
         v.push(Issue::err("datasetName", "Dataset name is required."));
     } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
@@ -425,8 +446,15 @@ pub fn validate_dataset_name(name: &str) -> Vec<Issue> {
             "datasetName",
             "Use only letters, digits, '-', '_' and '.' (it becomes part of file names).",
         ));
+    } else if name.starts_with('.') || name.ends_with('.') {
+        v.push(Issue::err(
+            "datasetName",
+            "The dataset name cannot start or end with '.' (it becomes a folder name).",
+        ));
     } else if name.len() > 80 {
         v.push(Issue::err("datasetName", "Keep the dataset name under 80 characters (Windows path limits)."));
+    } else if WINDOWS_RESERVED.contains(&stem.as_str()) {
+        v.push(Issue::err("datasetName", format!("'{name}' is a reserved file name on Windows. Pick another name.")));
     }
     v
 }
@@ -500,14 +528,26 @@ pub fn validate(
     }
     if let Some(dir) = env.and_then(|e| e.mitea_dir.as_deref()) {
         if let Some(known) = known_mirs(dir, &params.species) {
-            let unknown: Vec<&String> =
-                params.mir_list.iter().filter(|m| m.starts_with(prefix) && !known.contains(m.trim())).collect();
+            let unknown: Vec<&str> = params
+                .mir_list
+                .iter()
+                .map(|m| m.trim())
+                .filter(|m| m.starts_with(prefix) && !known.contains(*m))
+                .collect();
             if !unknown.is_empty() {
+                // Names are case-sensitive (hsa-miR-16-5p, not hsa-mir-16-5p): suggest the right spelling.
+                let fixes: Vec<String> = unknown
+                    .iter()
+                    .filter_map(|m| known.iter().find(|k| k.eq_ignore_ascii_case(m)).map(|k| format!("{m} → {k}")))
+                    .take(8)
+                    .collect();
+                let hint = if fixes.is_empty() { String::new() } else { format!(" Did you mean: {}?", fixes.join(", ")) };
                 v.push(Issue::err(
                     "mirList",
                     format!(
-                        "Not in the bundled miRTarBase targets (no targets → cannot be scored): {}",
-                        unknown.iter().take(8).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                        "Not in the bundled miRTarBase targets (no targets → cannot be scored): {}{}{hint}",
+                        unknown.iter().take(8).copied().collect::<Vec<_>>().join(", "),
+                        if unknown.len() > 8 { format!(" and {} more", unknown.len() - 8) } else { String::new() }
                     ),
                 ));
             }
@@ -524,19 +564,23 @@ pub fn validate(
     if params.sample_size == 0 {
         v.push(Issue::err("sampleSize", "Sample size must be at least 1."));
     }
+    // Upstream treats --cpus=0 as "all CPUs" (`cpus or cpu_count()`), which is not what 0 suggests.
+    if params.cpus == Some(0) {
+        v.push(Issue::err("cpus", "CPUs must be at least 1 (leave empty for all)."));
+    }
     if let (Some(c), Some(max)) = (params.cpus, env.and_then(|e| e.cpu_count)) {
-        if c == 0 {
-            v.push(Issue::err("cpus", "CPUs must be at least 1 (leave empty for all)."));
-        } else if c > max {
+        if c > max {
             v.push(Issue::warn("cpus", format!("Only {max} CPUs available; {c} requested.")));
         }
     }
 
     // --- populations (shape)
     let pops: Vec<String> = params.populations.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    if !pops.is_empty() {
+    // A non-empty list means Comparative mode was chosen, even if the labels are still blank;
+    // otherwise blank labels would silently run in Total mode.
+    if !params.populations.is_empty() {
         if pops.len() != 2 {
-            v.push(Issue::err("populations", "Comparative mode needs exactly two population labels."));
+            v.push(Issue::err("populations", "Comparative mode needs both population labels filled in."));
         } else {
             if pops[0] == pops[1] {
                 v.push(Issue::err("populations", "The two population labels must differ."));
@@ -617,6 +661,15 @@ pub fn validate(
             }
         } else if s.matrix_count > 1 && (s.format == "txt" || s.format == "tsv") {
             let per_file = params.sample_size as usize / s.matrix_count;
+            if per_file == 0 && params.sample_size > 0 {
+                v.push(Issue::err(
+                    "sampleSize",
+                    format!(
+                        "Sample size {} split over {} files is 0 cells per file. Use at least {}.",
+                        params.sample_size, s.matrix_count, s.matrix_count
+                    ),
+                ));
+            }
             for (name, cols) in &s.columns_per_matrix {
                 if let Some(c) = cols {
                     if *c < per_file {
@@ -764,5 +817,122 @@ mod tests {
         let v = validate(&p, "bad name", None, None);
         assert!(v.iter().any(|i| i.field == "mirList"));
         assert!(v.iter().any(|i| i.field == "datasetName"));
+    }
+
+    #[test]
+    fn corrupted_gz_is_reported_not_hung() {
+        let d = tmpdir("badgz");
+        write(&d.join("a.txt.gz"), "this is not gzip data at all");
+        let s = inspect(&d);
+        assert_eq!(s.format, "txt");
+        assert!(s.issues.iter().any(|i| i.level == Level::Error && i.message.contains("corrupted")), "{:?}", s.issues);
+        let d = tmpdir("badgz-mtx");
+        write(&d.join("S_matrix.mtx"), "%%MatrixMarket\n");
+        write(&d.join("S_genes.tsv"), "g\tG\n");
+        write(&d.join("S_barcodes.tsv.gz"), "garbage");
+        let s = inspect(&d);
+        assert!(s.issues.iter().any(|i| i.message.contains("could not be read")), "{:?}", s.issues);
+        // A truncated .gz (interrupted download) makes the decoder return errors forever;
+        // reading barcodes used to skip errors and never finish.
+        let mut enc = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+        for i in 0..50_000 {
+            writeln!(enc, "AAAC{i:06}-1").unwrap();
+        }
+        let gz = enc.finish().unwrap();
+        fs::write(d.join("S_barcodes.tsv.gz"), &gz[..gz.len() / 2]).unwrap();
+        let s = inspect(&d);
+        assert!(s.issues.iter().any(|i| i.message.contains("could not be read")), "{:?}", s.issues);
+    }
+
+    #[test]
+    fn archives_and_empty_folders() {
+        let d = tmpdir("zip");
+        write(&d.join("data.zip"), "PK");
+        let s = inspect(&d);
+        assert!(s.issues.iter().any(|i| i.message.contains("Extract it first")));
+        let d = tmpdir("empty");
+        let s = inspect(&d);
+        assert!(s.issues.iter().any(|i| i.level == Level::Error));
+        let s = inspect(&d.join("does-not-exist"));
+        assert!(s.issues.iter().any(|i| i.message.contains("not a folder")));
+    }
+
+    #[test]
+    fn dataset_names() {
+        for bad in ["", " ", "a b", "a/b", "..", ".", ".hidden", "name.", "CON", "nul.txt", "x😀", &"a".repeat(81)] {
+            assert!(!validate_dataset_name(bad).is_empty(), "{bad:?} should be rejected");
+        }
+        for ok in ["ds", "my-data_1.v2", "CONTROL", "con1"] {
+            assert!(validate_dataset_name(ok).is_empty(), "{ok:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn numbers_and_populations() {
+        let errs = |p: &RunParams, field: &str| {
+            validate(p, "ds", None, None).into_iter().any(|i| i.field == field && i.level == Level::Error)
+        };
+        let mut p = RunParams::default();
+        p.cpus = Some(0);
+        assert!(errs(&p, "cpus"), "cpus=0 means 'all' upstream; must be rejected even without an env");
+        p.cpus = None;
+        p.thresh = 0.0;
+        assert!(errs(&p, "thresh"));
+        p.thresh = f64::NAN;
+        assert!(errs(&p, "thresh"));
+        p.thresh = 1e-5;
+        assert!(!errs(&p, "thresh"));
+        // Comparative mode chosen but labels left blank must not silently run in Total mode.
+        p.populations = vec!["".into(), " ".into()];
+        assert!(errs(&p, "populations"));
+        p.populations = vec!["A".into(), "".into()];
+        assert!(errs(&p, "populations"));
+        p.populations = vec!["A,B".into(), "C".into()];
+        assert!(errs(&p, "populations"));
+        p.populations = vec!["A".into(), "B".into()];
+        assert!(!errs(&p, "populations"));
+        p.sample_size = 0;
+        assert!(errs(&p, "sampleSize"));
+    }
+
+    #[test]
+    fn sample_size_smaller_than_file_count() {
+        let d = tmpdir("persplit");
+        write(&d.join("a.txt"), "\tc1\tc2\ng\t1\t2\n");
+        write(&d.join("b.txt"), "\tc3\tc4\ng\t1\t2\n");
+        write(&d.join("c.txt"), "\tc5\tc6\ng\t1\t2\n");
+        let inp = input(&d);
+        let mut p = RunParams::default();
+        p.sample_size = 2;
+        let v = validate(&p, "ds", Some(&inp), None);
+        assert!(v.iter().any(|i| i.message.contains("0 cells per file")), "{v:?}");
+        p.sample_size = 6;
+        let v = validate(&p, "ds", Some(&inp), None);
+        assert!(!v.iter().any(|i| i.field == "sampleSize" && i.level == Level::Error), "{v:?}");
+    }
+
+    #[test]
+    fn mirs_case_hint_and_dedupe() {
+        let d = tmpdir("mirs");
+        write(&d.join("miRTarBase/hsa_MTI_filtered.csv"), "miRTarBase ID,miRNA,Target\nM1,hsa-miR-16-5p,G\n");
+        let env = PythonEnv { mitea_dir: Some(d.to_string_lossy().into()), ..Default::default() };
+        let mut p = RunParams::default();
+        p.mir_list = vec!["hsa-mir-16-5p".into(), "hsa-miR-16-5p".into(), "hsa-miR-16-5p".into()];
+        let v = validate(&p, "ds", None, Some(&env));
+        assert!(v.iter().any(|i| i.message.contains("hsa-mir-16-5p → hsa-miR-16-5p")), "{v:?}");
+        assert!(v.iter().any(|i| i.message.contains("listed twice")));
+        let inp = InputSet { summary: InputSummary { data_type: "scRNAseq".into(), ..inspect(&d) }, ..input(&d) };
+        let args = crate::runner::mitea_args(&inp, "ds", Path::new("/out"), &p);
+        assert!(args.contains(&"--miR_list=hsa-mir-16-5p,hsa-miR-16-5p".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn old_recipe_files_load_with_defaults() {
+        let r: Recipe = serde_json::from_str(r#"{"name":"old","params":{"species":"mus_musculus"}}"#).unwrap();
+        assert_eq!(r.params.species, "mus_musculus");
+        assert_eq!(r.params.sample_size, DEFAULT_SAMPLE_SIZE);
+        assert_eq!(r.schema, 1);
+        // NaN from an empty number field serializes as null: rejected, not silently defaulted.
+        assert!(serde_json::from_str::<RunParams>(r#"{"thresh":null}"#).is_err());
     }
 }
