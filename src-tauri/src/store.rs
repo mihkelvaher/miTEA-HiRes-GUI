@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use crate::models::*;
 use crate::util::*;
 
+pub const MAX_PROJECT_NAME: usize = 100;
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -69,14 +71,24 @@ impl Store {
         v
     }
 
-    pub fn create_project(&self, name: &str) -> Res<Project> {
-        let name = name.trim();
+    /// Trimmed project name, or why it cannot be used. `except` is the project being renamed.
+    pub fn check_project_name(&self, name: &str, except: Option<&str>) -> Res<String> {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         if name.is_empty() {
             return Err("Project name is required.".into());
         }
-        if self.list_projects().iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+        if name.chars().count() > MAX_PROJECT_NAME {
+            return Err(format!("Keep the project name under {MAX_PROJECT_NAME} characters."));
+        }
+        if self.list_projects().iter().any(|p| Some(p.id.as_str()) != except && p.name.to_lowercase() == name.to_lowercase()) {
             return Err(format!("A project named '{name}' already exists."));
         }
+        Ok(name)
+    }
+
+    pub fn create_project(&self, name: &str) -> Res<Project> {
+        let name = self.check_project_name(name, None)?;
+        let name = name.as_str();
         let base = slug(name);
         let mut id = base.clone();
         let mut i = 2;

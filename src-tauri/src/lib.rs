@@ -47,13 +47,70 @@ fn get_settings(state: S) -> Settings {
     state.settings.lock().unwrap().clone()
 }
 
-#[tauri::command]
-fn set_settings(state: S, settings: Settings) -> Res<Settings> {
-    let ws = PathBuf::from(&settings.workspace_dir);
-    if !ws.is_absolute() {
-        return Err("Workspace folder must be an absolute path.".into());
+/// Expand a leading `~` and trim stray whitespace from a typed path.
+fn clean_path(p: &str) -> PathBuf {
+    let p = p.trim();
+    if let Some(h) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) {
+        if p == "~" {
+            return h;
+        }
+        if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+            return h.join(rest);
+        }
     }
-    Store::new(&ws).ensure().map_err(|err| format!("Workspace not writable: {err}"))?;
+    PathBuf::from(p)
+}
+
+/// Check a workspace folder: absolute, not a file, creatable and writable.
+fn check_workspace(ws: &Path) -> Res<()> {
+    if ws.as_os_str().is_empty() || !ws.is_absolute() {
+        return Err(format!("Workspace folder must be a full path (e.g. {}), not '{}'.",
+            if cfg!(windows) { "C:\\Users\\me\\miTEA-HiRes" } else { "/Users/me/miTEA-HiRes" }, ws.display()));
+    }
+    if ws.exists() && !ws.is_dir() {
+        return Err(format!("{} is a file, not a folder.", ws.display()));
+    }
+    Store::new(ws).ensure().map_err(|err| format!("Cannot create the workspace in {}: {err}", ws.display()))?;
+    // create_dir_all succeeds on an existing read-only folder; prove we can write.
+    let probe = ws.join("logs").join(".write-test");
+    std::fs::write(&probe, b"").map_err(|err| format!("Workspace folder is not writable: {err}"))?;
+    let _ = std::fs::remove_file(probe);
+    Ok(())
+}
+
+/// A chosen interpreter: a venv / conda folder is accepted and resolved to its python.
+fn resolve_python(p: &str) -> Res<String> {
+    let path = clean_path(p);
+    let path = if path.is_dir() {
+        let inside = ["bin/python3", "bin/python", "Scripts/python.exe", "python.exe"]
+            .iter()
+            .map(|c| path.join(c))
+            .find(|c| c.is_file());
+        inside.ok_or_else(|| format!("{} is a folder without a Python interpreter in it.", path.display()))?
+    } else {
+        path
+    };
+    if !path.is_file() {
+        return Err(format!("Python interpreter not found: {}", path.display()));
+    }
+    Ok(path.to_string_lossy().into())
+}
+
+#[tauri::command]
+fn set_settings(state: S, mut settings: Settings) -> Res<Settings> {
+    let ws = clean_path(&settings.workspace_dir);
+    let ws_changed = ws != clean_path(&state.settings.lock().unwrap().workspace_dir);
+    if ws_changed && (!state.jobs.active_runs().is_empty() || state.jobs.setup.lock().unwrap().is_some()) {
+        return Err("Runs or an environment setup are still active. Wait for them (or stop them) before moving the workspace.".into());
+    }
+    check_workspace(&ws)?;
+    settings.workspace_dir = ws.to_string_lossy().into();
+    settings.python_path = settings.python_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(String::from);
+    if let Some(py) = &settings.python_path {
+        if state.python().as_deref() != Some(py.as_str()) {
+            settings.python_path = Some(resolve_python(py)?);
+        }
+    }
     let changed_python = state.python() != settings.python_path;
     write_json(&state.settings_path, &settings)?;
     *state.settings.lock().unwrap() = settings.clone();
@@ -93,6 +150,24 @@ async fn get_env(state: S<'_>, refresh: bool) -> Res<Option<PythonEnv>> {
     Ok(Some(env))
 }
 
+/// Probe an interpreter the user browsed to or typed, before it is saved.
+#[tauri::command]
+async fn probe_python(state: S<'_>, path: String) -> Res<PythonEnv> {
+    let app_data = state.app_data.clone();
+    blocking(move || {
+        let py = resolve_python(&path)?;
+        Ok(python::probe(&py, &app_data))
+    })
+    .await
+}
+
+/// Job id of the environment setup in progress, if any (so a reopened Settings window
+/// shows it instead of offering to start a second one).
+#[tauri::command]
+fn setup_status(state: S) -> Option<String> {
+    state.jobs.setup.lock().unwrap().clone()
+}
+
 struct Step {
     label: String,
     prog: String,
@@ -107,13 +182,24 @@ fn step(label: &str, prog: impl Into<String>, args: &[&str], env: &[(String, Str
 /// Run setup steps in order on a background thread, logging each one to the command log.
 /// If xlmhg's compiled extension is still missing afterwards, try to build it (needs a
 /// C compiler). Emits `setup-finished` with the interpreter that was set up.
-fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: String) -> String {
+fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: String) -> Res<String> {
     let store = state.store();
     let jobs = state.jobs.clone();
     let app_data = state.app_data.clone();
     let log = store.root.join("logs").join(format!("setup-{}.log", new_id()));
     let gid = new_id();
     let group = gid.clone();
+    {
+        // Claim the setup slot; a second click (or a second window) is refused.
+        let mut slot = jobs.setup.lock().unwrap();
+        if slot.is_some() {
+            return Err("Setup is already running. Its progress is shown in the command log.".into());
+        }
+        if !jobs.active_runs().is_empty() {
+            return Err("Runs are queued or running. Setup replaces the Python they use: wait for them or stop them first.".into());
+        }
+        *slot = Some(gid.clone());
+    }
     std::thread::spawn(move || {
         let run = |i: usize, s: &Step| -> bool {
             let mut entry = CommandEntry {
@@ -156,9 +242,21 @@ fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: Stri
             let fix = step("Build xlmhg C extension (no prebuilt wheel; needs a C compiler)", target_py.clone(), &["-c", python::FIX_XLMHG], &[]);
             ok = run(steps.len(), &fix) && python::probe(&target_py, &app_data).xlmhg_compiled;
         }
+        // Select the new interpreter here rather than in the Settings window, which may
+        // have been closed (or reopened) while setup was running.
+        if ok {
+            let st = app.state::<AppState>();
+            let mut s = st.settings.lock().unwrap().clone();
+            s.python_path = Some(target_py.clone());
+            if write_json(&st.settings_path, &s).is_ok() {
+                *st.settings.lock().unwrap() = s;
+            }
+            *st.env.lock().unwrap() = None;
+        }
+        *jobs.setup.lock().unwrap() = None;
         let _ = app.emit("setup-finished", serde_json::json!({ "jobId": gid, "ok": ok, "python": target_py }));
     });
-    group
+    Ok(group)
 }
 
 /// Locate uv: the copy bundled next to the app executable, else a user install.
@@ -227,15 +325,21 @@ fn auto_setup(app: AppHandle, state: S) -> Res<String> {
             env: env.clone(),
         },
     ];
-    Ok(run_setup(app, &state, steps, venv_py))
+    run_setup(app, &state, steps, venv_py)
 }
 
 /// Advanced: create a venv from a given interpreter, or (upgrade_only) install/update
 /// miTEA-HiRes directly into it.
 #[tauri::command]
 fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) -> Res<String> {
+    let base_python = resolve_python(&base_python)?;
     let venv_py = python::managed_venv_python(&state.app_data).to_string_lossy().to_string();
-    let venv_dir = state.app_data.join("python-env").to_string_lossy().to_string();
+    let venv_root = state.app_data.join("python-env");
+    let venv_dir = venv_root.to_string_lossy().to_string();
+    if !upgrade_only && Path::new(&base_python).starts_with(&venv_root) {
+        return Err("The selected Python is the app environment itself; it cannot be rebuilt from itself. \
+                    Pick another interpreter, or use “Set up automatically”.".into());
+    }
     let target_py = if upgrade_only { base_python.clone() } else { venv_py };
     let mut steps = vec![];
     if !upgrade_only {
@@ -248,7 +352,7 @@ fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) 
     }
     args.extend(["mitea-hires".into(), "xlmhg".into(), SETUPTOOLS_PIN.into()]);
     steps.push(Step { label: "Install / update miTEA-HiRes".into(), prog: target_py.clone(), args, env: vec![] });
-    Ok(run_setup(app, &state, steps, target_py))
+    run_setup(app, &state, steps, target_py)
 }
 
 #[tauri::command]
@@ -270,16 +374,13 @@ fn create_project(state: S, name: String) -> Res<Project> {
 
 #[tauri::command]
 fn update_project(state: S, project: Project) -> Res<Project> {
-    if project.name.trim().is_empty() {
-        return Err("Project name is required.".into());
-    }
     let store = state.store();
-    if store.list_projects().iter().any(|p| p.id != project.id && p.name.eq_ignore_ascii_case(project.name.trim())) {
-        return Err("Another project already has that name.".into());
-    }
-    store.get_project(&project.id)?;
-    store.save_project(&project)?;
-    Ok(project)
+    // Only the name and notes are editable; id and creation date come from disk.
+    let mut p = store.get_project(&project.id).map_err(|_| "That project no longer exists.".to_string())?;
+    p.name = store.check_project_name(&project.name, Some(&p.id))?;
+    p.notes = project.notes;
+    store.save_project(&p)?;
+    Ok(p)
 }
 
 // ------------------------------------------------------------------ inputs
@@ -291,29 +392,92 @@ fn list_inputs(state: S, project_id: String) -> Vec<InputSet> {
 
 /// Group dropped paths into input sets:
 /// - each folder becomes one input set;
-/// - loose files are grouped together into one input set;
-/// - sibling `filtered_feature_bc_matrix` + `spatial` folders are combined (Visium).
+/// - loose files are grouped together per parent folder;
+/// - sibling `filtered_feature_bc_matrix` + `spatial` folders are combined (Visium), per parent.
+///
+/// Duplicates are dropped and members are sorted, so the same drop always gives the same groups.
 fn group_drops(paths: &[PathBuf]) -> Vec<(String, Vec<PathBuf>, bool)> {
-    let mut groups = vec![];
-    let names = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let visium: Vec<PathBuf> = paths
-        .iter()
-        .filter(|p| p.is_dir() && (names(p) == "filtered_feature_bc_matrix" || names(p) == "spatial"))
-        .cloned()
-        .collect();
-    let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
-    if !visium.is_empty() {
-        let parent = visium[0].parent().map(|p| names(&p.to_path_buf())).unwrap_or("visium".into());
-        groups.push((parent, visium.clone(), true));
+    let names = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut uniq: Vec<PathBuf> = vec![];
+    for p in paths {
+        if !uniq.contains(p) {
+            uniq.push(p.clone());
+        }
     }
-    for p in paths.iter().filter(|p| p.is_dir() && !visium.contains(p)) {
+    let is_visium = |p: &PathBuf| p.is_dir() && (names(p) == "filtered_feature_bc_matrix" || names(p) == "spatial");
+    // (parent, members) in first-seen order
+    let by_parent = |pred: &dyn Fn(&PathBuf) -> bool| {
+        let mut out: Vec<(PathBuf, Vec<PathBuf>)> = vec![];
+        for p in uniq.iter().filter(|p| pred(p)) {
+            let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+            match out.iter_mut().find(|(k, _)| *k == parent) {
+                Some((_, v)) => v.push(p.clone()),
+                None => out.push((parent, vec![p.clone()])),
+            }
+        }
+        for (_, v) in out.iter_mut() {
+            v.sort();
+        }
+        out
+    };
+    let visium = by_parent(&is_visium);
+    let files = by_parent(&|p: &PathBuf| p.is_file() && !is_junk(&names(p)));
+    let mut groups = vec![];
+    for (parent, members) in visium {
+        let n = names(&parent);
+        groups.push((if n.is_empty() { "visium".into() } else { n }, members, true));
+    }
+    for p in uniq.iter().filter(|p| p.is_dir() && !is_visium(p)) {
         groups.push((names(p), vec![p.clone()], false));
     }
-    if !files.is_empty() {
-        let parent = files[0].parent().map(|p| names(&p.to_path_buf())).unwrap_or("files".into());
-        groups.push((parent, files, true));
+    for (parent, members) in files {
+        let n = names(&parent);
+        groups.push((if n.is_empty() { "files".into() } else { n }, members, true));
     }
     groups
+}
+
+/// Validate a drop before anything is copied, and group it. All-or-nothing: a problem
+/// with any path (missing, inside the workspace, already added) rejects the whole drop.
+fn plan_drop(paths: &[PathBuf], workspace: &Path, existing: &[InputSet]) -> Res<Vec<(String, Vec<PathBuf>, bool)>> {
+    if paths.is_empty() {
+        return Err("Nothing was dropped.".into());
+    }
+    let mut real = vec![];
+    for p in paths {
+        let c = p.canonicalize().map_err(|_| format!("{} does not exist (or cannot be read).", p.display()))?;
+        real.push(c);
+    }
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    for (p, c) in paths.iter().zip(&real) {
+        if c.starts_with(&ws) {
+            return Err(format!("{} is inside the app workspace. Drop the original data instead.", p.display()));
+        }
+        if c.is_dir() && ws.starts_with(c) {
+            return Err(format!(
+                "{} contains the app workspace ({}), so copying it would copy the workspace into itself. \
+                 Drop the folder that holds just the dataset.",
+                p.display(),
+                ws.display()
+            ));
+        }
+    }
+    let groups = group_drops(&real);
+    if groups.is_empty() {
+        return Err("No data files or folders in the drop (only system files such as .DS_Store).".into());
+    }
+    let sorted = |v: &[String]| {
+        let mut v: Vec<String> = v.to_vec();
+        v.sort();
+        v
+    };
+    for (name, members, _) in &groups {
+        let originals: Vec<String> = members.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        if let Some(i) = existing.iter().find(|i| sorted(&i.original_paths) == originals) {
+            return Err(format!("'{name}' was already added to this project (as '{}'). Nothing was added.", i.name));
+        }
+    }
+    Ok(groups)
 }
 
 #[tauri::command]
@@ -322,21 +486,12 @@ async fn add_inputs(app: AppHandle, state: S<'_>, project_id: String, paths: Vec
     store.get_project(&project_id)?;
     blocking(move || {
         let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        if let Some(missing) = paths.iter().find(|p| !p.exists()) {
-            return Err(format!("{} does not exist.", missing.display()));
-        }
-        let ws = store.root.canonicalize().unwrap_or(store.root.clone());
-        if paths.iter().any(|p| p.canonicalize().map(|c| c.starts_with(&ws)).unwrap_or(false)) {
-            return Err("That path is inside the app workspace. Drop the original data instead.".into());
-        }
         let existing = store.list_inputs(&project_id);
+        let groups = plan_drop(&paths, &store.root, &existing)?;
         let mut out = vec![];
-        for (name, members, must_copy) in group_drops(&paths) {
+        for (name, members, must_copy) in groups {
             let id = new_id();
             let originals: Vec<String> = members.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            if existing.iter().any(|i| i.original_paths == originals) {
-                return Err(format!("'{name}' was already added to this project."));
-            }
             let mode = if copy || must_copy { "copied" } else { "referenced" };
             let data_path = if mode == "copied" {
                 let dst = store.inputs_dir(&project_id).join(&id);
@@ -432,6 +587,10 @@ fn rename_input(state: S, project_id: String, input_id: String, name: String) ->
 fn remove_input(state: S, project_id: String, input_id: String) -> Res<()> {
     let store = state.store();
     let i = store.get_input(&project_id, &input_id)?;
+    let active = state.jobs.active_runs();
+    if store.list_runs(&project_id).iter().any(|r| r.input_id == input_id && active.contains(&r.id)) {
+        return Err(format!("'{}' has a queued or running run. Stop it first, then remove the input.", i.name));
+    }
     if i.mode == "copied" {
         let dir = PathBuf::from(&i.data_path);
         // Safety: only ever delete inside this project's inputs folder.
@@ -483,12 +642,30 @@ async fn start_runs(
     let store = state.store();
     let env = state.env.lock().unwrap().clone();
     let Some(_python) = state.python() else { return Err("Select a Python environment first.".into()) };
+    if state.jobs.setup.lock().unwrap().is_some() {
+        return Err("The Python environment is being set up. Start runs when setup has finished.".into());
+    }
+    if items.is_empty() {
+        return Err("Select at least one input.".into());
+    }
     let recipe = recipe_id.as_ref().and_then(|id| store.list_recipes().into_iter().find(|r| &r.id == id));
 
     let mut runs = vec![];
     let mut seen = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
     for item in &items {
-        let input = store.get_input(&project_id, &item.input_id)?;
+        let mut input = store
+            .get_input(&project_id, &item.input_id)
+            .map_err(|_| "One of the selected inputs no longer exists. Refresh and select again.".to_string())?;
+        // The folder may have changed since it was added (a cached .pkl left by an
+        // interrupted run, files edited in place): judge the run on what is there now.
+        if Path::new(&input.data_path).is_dir() {
+            input.summary = inspect::inspect(Path::new(&input.data_path));
+            let _ = store.save_input(&project_id, &input);
+        }
+        if !names.insert(item.dataset_name.clone()) {
+            return Err(format!("Dataset name '{}' is used twice in this batch.", item.dataset_name));
+        }
         let issues = inspect::validate(&params, &item.dataset_name, Some(&input), env.as_ref());
         let errors: Vec<String> = issues.iter().filter(|i| i.level == Level::Error).map(|i| i.message.clone()).collect();
         if !errors.is_empty() {
@@ -525,15 +702,19 @@ async fn start_runs(
         });
     }
     for r in &runs {
-        std::fs::create_dir_all(&r.results_dir).map_err(e)?;
-        store.save_run(r)?;
-        let _ = app.emit("run-updated", r);
+        std::fs::create_dir_all(&r.results_dir).map_err(|err| format!("Cannot create the output folder: {err}"))?;
     }
     {
+        // Save and enqueue under the queue lock, so neither the worker nor list_runs
+        // can see a saved-but-not-queued run (which would look interrupted).
         let mut q = state.jobs.queue.lock().unwrap();
         for r in &runs {
+            store.save_run(r)?;
             q.push_back((project_id.clone(), r.id.clone()));
         }
+    }
+    for r in &runs {
+        let _ = app.emit("run-updated", r);
     }
     state.jobs.wake.notify_all();
     Ok(runs)
@@ -542,14 +723,14 @@ async fn start_runs(
 #[tauri::command]
 fn list_runs(state: S, project_id: String) -> Vec<RunRecord> {
     let store = state.store();
-    let queued: Vec<String> = state.jobs.queue.lock().unwrap().iter().map(|(_, r)| r.clone()).collect();
-    let running: Vec<String> = state.jobs.pids.lock().unwrap().keys().cloned().collect();
+    // Lock order (queue, then current) matches start_runs, so a run being enqueued is seen.
+    let active = state.jobs.active_runs();
     store
         .list_runs(&project_id)
         .into_iter()
         .map(|mut r| {
             // Runs left "running"/"queued" by a crash or quit are not actually alive.
-            if (r.status == "running" && !running.contains(&r.id)) || (r.status == "queued" && !queued.contains(&r.id)) {
+            if (r.status == "running" || r.status == "queued") && !active.contains(&r.id) {
                 r.status = "interrupted".into();
             }
             r
@@ -575,20 +756,28 @@ fn cancel_run(app: AppHandle, state: S, project_id: String, run_id: String) -> R
         return Ok(());
     }
     let pid = state.jobs.pids.lock().unwrap().get(&run_id).copied();
+    let current = state.jobs.current.lock().unwrap().as_deref() == Some(run_id.as_str());
     match pid {
         Some(pid) => {
             state.jobs.cancelled.lock().unwrap().insert(run_id);
             runner::kill_tree(pid);
             Ok(())
         }
-        None => Err("Run is not running.".into()),
+        // Taken off the queue but its process is not started yet (or just ended):
+        // the worker checks this flag before starting.
+        None if current => {
+            state.jobs.cancelled.lock().unwrap().insert(run_id);
+            Ok(())
+        }
+        // Already finished, or a second click on Stop: nothing left to do.
+        None => Ok(()),
     }
 }
 
 #[tauri::command]
 fn read_text_tail(path: String, max_bytes: Option<u64>) -> Res<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(&path).map_err(e)?;
+    let mut f = std::fs::File::open(&path).map_err(|err| format!("Cannot open log {path}: {err}"))?;
     let len = f.metadata().map_err(e)?.len();
     let max = max_bytes.unwrap_or(512 * 1024);
     if len > max {
@@ -607,10 +796,38 @@ fn list_recipes(state: S) -> Vec<Recipe> {
 }
 
 #[tauri::command]
-fn save_recipe(state: S, mut recipe: Recipe) -> Res<Recipe> {
-    let store = state.store();
-    if recipe.name.trim().is_empty() {
+/// Recipe ids become file names: only accept the ones this app generates.
+fn check_recipe_id(id: &str) -> Res<()> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Invalid recipe id.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_recipe(state: S, recipe: Recipe) -> Res<Recipe> {
+    save_recipe_in(&state.store(), recipe, state.env.lock().unwrap().as_ref().and_then(|e| e.mitea_version.clone()))
+}
+
+fn save_recipe_in(store: &Store, mut recipe: Recipe, mitea_version: Option<String>) -> Res<Recipe> {
+    recipe.name = recipe.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if recipe.name.is_empty() {
         return Err("Recipe name is required.".into());
+    }
+    if recipe.name.chars().count() > 100 {
+        return Err("Keep the recipe name under 100 characters.".into());
+    }
+    if recipe.schema > RECIPE_SCHEMA {
+        return Err(format!(
+            "This recipe was made by a newer version of the app (format {}, this app reads {RECIPE_SCHEMA}). Update the app to use it.",
+            recipe.schema
+        ));
+    }
+    if !recipe.id.is_empty() {
+        check_recipe_id(&recipe.id)?;
+        if !store.recipe_path(&recipe.id).exists() {
+            return Err("That recipe was deleted. Use “Save as recipe…” to save these settings as a new one.".into());
+        }
     }
     if recipe.id.is_empty() {
         recipe.id = new_id();
@@ -626,11 +843,13 @@ fn save_recipe(state: S, mut recipe: Recipe) -> Res<Recipe> {
     if let Some(i) = structural.first() {
         return Err(format!("Recipe is invalid: {}", i.message));
     }
-    recipe.name = recipe.name.trim().into();
+    if recipe.created.is_empty() {
+        recipe.created = now();
+    }
     recipe.updated = now();
-    recipe.schema = 1;
+    recipe.schema = RECIPE_SCHEMA;
     if recipe.mitea_version.is_none() {
-        recipe.mitea_version = state.env.lock().unwrap().as_ref().and_then(|e| e.mitea_version.clone());
+        recipe.mitea_version = mitea_version;
     }
     store.save_recipe(&recipe)?;
     Ok(recipe)
@@ -638,28 +857,39 @@ fn save_recipe(state: S, mut recipe: Recipe) -> Res<Recipe> {
 
 #[tauri::command]
 fn delete_recipe(state: S, id: String) -> Res<()> {
-    std::fs::remove_file(state.store().recipe_path(&id)).map_err(e)
+    check_recipe_id(&id)?;
+    match std::fs::remove_file(state.store().recipe_path(&id)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(e(err)),
+        _ => Ok(()),
+    }
 }
 
 #[tauri::command]
 fn export_recipe(state: S, id: String, path: String) -> Res<()> {
+    check_recipe_id(&id)?;
     let store = state.store();
-    let r: Recipe = read_json(&store.recipe_path(&id))?;
-    write_json(Path::new(&path), &r)
+    let r: Recipe = read_json(&store.recipe_path(&id)).map_err(|_| "That recipe no longer exists.".to_string())?;
+    write_json(Path::new(&path), &r).map_err(|err| format!("Could not write {path}: {err}"))
 }
 
 #[tauri::command]
 fn import_recipe(state: S, path: String) -> Res<Recipe> {
-    let mut r: Recipe = read_json(Path::new(&path)).map_err(|err| format!("Not a valid recipe file: {err}"))?;
-    let store = state.store();
+    import_recipe_in(&state.store(), Path::new(&path), state.env.lock().unwrap().as_ref().and_then(|e| e.mitea_version.clone()))
+}
+
+fn import_recipe_in(store: &Store, path: &Path, mitea_version: Option<String>) -> Res<Recipe> {
+    let text = std::fs::read_to_string(path).map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+    let mut r: Recipe = serde_json::from_str(&text)
+        .map_err(|err| format!("{} is not a miTEA-HiRes recipe file ({err}).", path.display()))?;
     r.id = String::new();
+    r.name = r.name.split_whitespace().collect::<Vec<_>>().join(" ");
     let base = r.name.clone();
     let mut n = 2;
     while store.list_recipes().iter().any(|x| x.name.eq_ignore_ascii_case(&r.name)) {
         r.name = format!("{base} ({n})");
         n += 1;
     }
-    save_recipe(state, r)
+    save_recipe_in(store, r, mitea_version)
 }
 
 // ------------------------------------------------------------------ log & files
@@ -671,11 +901,17 @@ fn list_commands(state: S, project_id: Option<String>) -> Vec<CommandEntry> {
 
 #[tauri::command]
 fn open_path(path: String) -> Res<()> {
+    if !Path::new(&path).exists() {
+        return Err(format!("{path} no longer exists (moved or deleted?)."));
+    }
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(e)
 }
 
 #[tauri::command]
 fn reveal_path(path: String) -> Res<()> {
+    if !Path::new(&path).exists() {
+        return Err(format!("{path} no longer exists (moved or deleted?)."));
+    }
     tauri_plugin_opener::reveal_item_in_dir(&path).map_err(e)
 }
 
@@ -735,6 +971,8 @@ pub fn run() {
             set_settings,
             detect_pythons,
             get_env,
+            probe_python,
+            setup_status,
             setup_env,
             auto_setup,
             has_uv,
@@ -774,4 +1012,164 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mitea-gui-lib-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn input_from(originals: &[PathBuf]) -> InputSet {
+        InputSet {
+            id: "i".into(),
+            name: "old".into(),
+            original_paths: originals.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+            mode: "copied".into(),
+            data_path: String::new(),
+            added: String::new(),
+            summary: inspect::inspect(Path::new("/nonexistent")),
+        }
+    }
+
+    #[test]
+    fn drops_are_grouped_and_deduplicated() {
+        let d = tmpdir("drops");
+        for s in ["s1", "s2"] {
+            fs::create_dir_all(d.join(s).join("filtered_feature_bc_matrix")).unwrap();
+            fs::create_dir_all(d.join(s).join("spatial")).unwrap();
+        }
+        fs::create_dir_all(d.join("sc")).unwrap();
+        fs::write(d.join("a.txt"), "x").unwrap();
+        fs::write(d.join("b.txt"), "x").unwrap();
+        fs::write(d.join(".DS_Store"), "x").unwrap();
+        let p = |s: &str| d.join(s);
+        let g = group_drops(&[
+            p("s1/spatial"), p("s1/filtered_feature_bc_matrix"), p("s2/filtered_feature_bc_matrix"), p("s2/spatial"),
+            p("sc"), p("sc"), p("b.txt"), p("a.txt"), p(".DS_Store"),
+        ]);
+        let names: Vec<&str> = g.iter().map(|(n, _, _)| n.as_str()).collect();
+        // Two Visium samples stay apart (they used to be merged and overwrite each other).
+        let parent = d.file_name().unwrap().to_str().unwrap();
+        assert_eq!(names, ["s1", "s2", "sc", parent]);
+        assert_eq!(g[0].1.len(), 2);
+        assert_eq!(g[3].1, vec![p("a.txt"), p("b.txt")]);
+    }
+
+    #[test]
+    fn drop_plan_rejects_bad_paths() {
+        let d = tmpdir("plan");
+        let ws = d.join("ws");
+        fs::create_dir_all(ws.join("projects")).unwrap();
+        fs::create_dir_all(d.join("data")).unwrap();
+        // missing
+        assert!(plan_drop(&[d.join("missing")], &ws, &[]).unwrap_err().contains("does not exist"));
+        // inside workspace
+        assert!(plan_drop(&[ws.join("projects")], &ws, &[]).unwrap_err().contains("inside the app workspace"));
+        // contains the workspace: copying would recurse into itself
+        assert!(plan_drop(&[d.clone()], &ws, &[]).unwrap_err().contains("contains the app workspace"));
+        // only junk
+        fs::write(d.join("data/.DS_Store"), "x").unwrap();
+        assert!(plan_drop(&[d.join("data/.DS_Store")], &ws, &[]).is_err());
+        // already added, also via a different spelling of the same path
+        let existing = [input_from(&[d.join("data")])];
+        let again = d.join("data").join("..").join("data");
+        assert!(plan_drop(&[again], &ws, &existing).unwrap_err().contains("already added"));
+        // nothing dropped
+        assert!(plan_drop(&[], &ws, &[]).is_err());
+        assert_eq!(plan_drop(&[d.join("data")], &ws, &[]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn workspace_and_python_paths() {
+        let d = tmpdir("ws");
+        assert!(check_workspace(Path::new("")).is_err());
+        assert!(check_workspace(Path::new("relative/dir")).unwrap_err().contains("full path"));
+        fs::write(d.join("file"), "x").unwrap();
+        assert!(check_workspace(&d.join("file")).unwrap_err().contains("is a file"));
+        assert!(check_workspace(&d.join("new/nested")).is_ok());
+        assert!(d.join("new/nested/projects").is_dir());
+        assert_eq!(clean_path("  /tmp/x  "), PathBuf::from("/tmp/x"));
+        if let Some(h) = std::env::var_os("HOME") {
+            assert_eq!(clean_path("~/ws"), PathBuf::from(h).join("ws"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = d.join("ro");
+            Store::new(&ro).ensure().unwrap();
+            fs::set_permissions(ro.join("logs"), fs::Permissions::from_mode(0o555)).unwrap();
+            let r = check_workspace(&ro);
+            fs::set_permissions(ro.join("logs"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(r.unwrap_err().contains("not writable"));
+        }
+        // python: missing file, folder without python, venv folder resolves to its interpreter
+        assert!(resolve_python(d.join("nope").to_str().unwrap()).unwrap_err().contains("not found"));
+        assert!(resolve_python(d.to_str().unwrap()).unwrap_err().contains("without a Python"));
+        let venv = d.join("venv");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("bin/python3"), "").unwrap();
+        assert_eq!(resolve_python(venv.to_str().unwrap()).unwrap(), venv.join("bin/python3").to_string_lossy());
+    }
+
+    #[test]
+    fn project_names() {
+        let d = tmpdir("projects");
+        let store = Store::new(&d);
+        store.ensure().unwrap();
+        let p = store.create_project("  My   study ").unwrap();
+        assert_eq!(p.name, "My study");
+        assert!(store.create_project("my study").is_err());
+        assert!(store.create_project("   ").is_err());
+        assert!(store.create_project(&"x".repeat(101)).is_err());
+        let a = store.create_project("a/b\\c").unwrap();
+        assert!(!a.id.contains('/') && !a.id.contains('\\'));
+        let u1 = store.create_project("Étude 日本").unwrap();
+        let u2 = store.create_project("日本").unwrap();
+        assert_ne!(u1.id, u2.id);
+        // Renaming to its own name (different case) is fine; to another project's name is not.
+        assert_eq!(store.check_project_name("MY STUDY", Some(&p.id)).unwrap(), "MY STUDY");
+        assert!(store.check_project_name("日本", Some(&p.id)).is_err());
+    }
+
+    #[test]
+    fn recipe_import_and_save() {
+        let d = tmpdir("recipes");
+        let store = Store::new(d.join("ws"));
+        store.ensure().unwrap();
+        let f = d.join("r.json");
+        fs::write(&f, "not json").unwrap();
+        assert!(import_recipe_in(&store, &f, None).unwrap_err().contains("not a miTEA-HiRes recipe"));
+        fs::write(&f, r#"{"some":"other json"}"#).unwrap();
+        assert!(import_recipe_in(&store, &f, None).is_err());
+        fs::write(&f, r#"{"name":"future","params":{},"schema":7}"#).unwrap();
+        assert!(import_recipe_in(&store, &f, None).unwrap_err().contains("newer version"));
+        // Older / minimal file: defaults fill the gaps; name clash gets a suffix.
+        fs::write(&f, r#"{"name":" Mouse  run ","params":{"species":"mus_musculus","mirList":["mmu-miR-1a-3p"]}}"#).unwrap();
+        let a = import_recipe_in(&store, &f, Some("0.0.19".into())).unwrap();
+        assert_eq!(a.name, "Mouse run");
+        assert_eq!(a.params.sample_size, models::DEFAULT_SAMPLE_SIZE);
+        assert!(!a.created.is_empty());
+        let b = import_recipe_in(&store, &f, None).unwrap();
+        assert_eq!(b.name, "Mouse run (2)");
+        // Invalid params are refused.
+        fs::write(&f, r#"{"name":"bad","params":{"thresh":5}}"#).unwrap();
+        assert!(import_recipe_in(&store, &f, None).unwrap_err().contains("invalid"));
+        // Saving onto a deleted recipe does not resurrect it; path-like ids are refused.
+        let mut gone = a.clone();
+        fs::remove_file(store.recipe_path(&a.id)).unwrap();
+        gone.name = "x".into();
+        assert!(save_recipe_in(&store, gone.clone(), None).unwrap_err().contains("deleted"));
+        gone.id = "../../evil".into();
+        assert!(save_recipe_in(&store, gone, None).is_err());
+        let mut dup = b.clone();
+        dup.id = String::new();
+        assert!(save_recipe_in(&store, dup, None).unwrap_err().contains("already exists"));
+    }
 }
