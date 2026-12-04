@@ -27,22 +27,31 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Res<T> {
 }
 
 /// Write via temp file + rename so a crash never leaves half-written JSON.
+/// Each call uses its own temp file: two threads saving the same record at once
+/// (e.g. an input re-inspected by start_runs while the worker saves it) must not
+/// write into, or rename away, each other's temp file.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Res<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(e)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let body = serde_json::to_string_pretty(value).map_err(e)?;
-    fs::write(&tmp, body).map_err(e)?;
-    fs::rename(&tmp, path).map_err(e)
+    if let Err(err) = fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e(err));
+    }
+    Ok(())
 }
 
+/// Append one line with a single write, so lines appended at the same time by several
+/// threads (worker, setup, copies) cannot interleave inside one JSONL record.
 pub fn append_line(path: &Path, line: &str) -> Res<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(e)?;
     }
     let mut f = fs::OpenOptions::new().create(true).append(true).open(path).map_err(e)?;
-    writeln!(f, "{line}").map_err(e)
+    f.write_all(format!("{line}\n").as_bytes()).map_err(e)
 }
 
 /// Quote one argument for display as a POSIX / PowerShell-ish command line.
@@ -181,6 +190,36 @@ mod tests {
         copy_dir(&d, &dst.join("c")).unwrap();
         assert!(dst.join("c/a/b/x.txt").is_file());
         assert_eq!(walk_files(&dst).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_json_writes_and_appends() {
+        let d = tmpdir("concurrent");
+        let json = d.join("rec.json");
+        let log = d.join("log.jsonl");
+        let line = format!("{{\"pad\":\"{}\"}}", "x".repeat(2000));
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let (json, log, line) = (json.clone(), log.clone(), line.clone());
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        // A shared temp file made these fail ("No such file") or mix bodies.
+                        write_json(&json, &vec![t * 1000 + i; 200]).unwrap();
+                        append_line(&log, &line).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let v: Vec<u32> = read_json(&json).unwrap();
+        assert_eq!(v.len(), 200);
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 400);
+        assert!(text.lines().all(|l| l == line));
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
     }
 
     #[test]

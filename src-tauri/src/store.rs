@@ -117,7 +117,7 @@ impl Store {
         let mut v: Vec<InputSet> = fs::read_dir(self.inputs_dir(pid))
             .map(|rd| {
                 rd.flatten()
-                    .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
+                    .filter(|e| is_record(&e.path()))
                     .filter_map(|e| read_json(&e.path()).ok())
                     .collect()
             })
@@ -138,7 +138,7 @@ impl Store {
     // ---- runs
     pub fn list_runs(&self, pid: &str) -> Vec<RunRecord> {
         let mut v: Vec<RunRecord> = fs::read_dir(self.runs_dir(pid))
-            .map(|rd| rd.flatten().filter_map(|e| read_json(&e.path()).ok()).collect())
+            .map(|rd| rd.flatten().filter(|e| is_record(&e.path())).filter_map(|e| read_json(&e.path()).ok()).collect())
             .unwrap_or_default();
         v.sort_by(|a, b| b.created.cmp(&a.created));
         v
@@ -153,7 +153,7 @@ impl Store {
     // ---- recipes
     pub fn list_recipes(&self) -> Vec<Recipe> {
         let mut v: Vec<Recipe> = fs::read_dir(self.root.join("recipes"))
-            .map(|rd| rd.flatten().filter_map(|e| read_json(&e.path()).ok()).collect())
+            .map(|rd| rd.flatten().filter(|e| is_record(&e.path())).filter_map(|e| read_json(&e.path()).ok()).collect())
             .unwrap_or_default();
         v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         v
@@ -186,6 +186,13 @@ impl Store {
     }
 }
 
+/// A saved `<id>.json` record, not a temp file of write_json caught mid-save
+/// (which would show the same run or recipe twice) or other stray file.
+fn is_record(p: &Path) -> bool {
+    p.extension().map(|x| x == "json").unwrap_or(false)
+        && !p.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(true)
+}
+
 /// Move a file, falling back to copy+delete across volumes.
 pub fn move_file(src: &Path, dst: &Path) -> Res<()> {
     if let Some(d) = dst.parent() {
@@ -196,4 +203,23 @@ pub fn move_file(src: &Path, dst: &Path) -> Res<()> {
     }
     fs::copy(src, dst).map_err(e)?;
     fs::remove_file(src).map_err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_files_are_not_listed() {
+        let d = std::env::temp_dir().join(format!("mitea-gui-store-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let store = Store::new(&d);
+        store.ensure().unwrap();
+        let r: Recipe = serde_json::from_str(r#"{"id":"r1","name":"a","params":{}}"#).unwrap();
+        store.save_recipe(&r).unwrap();
+        // A complete temp file caught between write and rename used to be listed too.
+        fs::copy(store.recipe_path("r1"), d.join("recipes").join(".r1.json.abc.tmp")).unwrap();
+        fs::copy(store.recipe_path("r1"), d.join("recipes").join("r1.json.tmp")).unwrap();
+        assert_eq!(store.list_recipes().len(), 1);
+    }
 }
