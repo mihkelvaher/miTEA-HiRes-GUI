@@ -579,9 +579,9 @@ fn plan_drop(paths: &[PathBuf], workspace: &Path, existing: &[InputSet]) -> Res<
     let mut real = vec![];
     for p in paths {
         let c = p.canonicalize().map_err(|_| format!("{} does not exist (or cannot be read).", p.display()))?;
-        real.push(c);
+        real.push(util::simplify_path(c));
     }
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = workspace.canonicalize().map(util::simplify_path).unwrap_or_else(|_| workspace.to_path_buf());
     for (p, c) in paths.iter().zip(&real) {
         if c.starts_with(&ws) {
             return Err(format!("{} is inside the app workspace. Drop the original data instead.", p.display()));

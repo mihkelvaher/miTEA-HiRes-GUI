@@ -162,8 +162,34 @@ pub fn human_bytes(n: u64) -> String {
     format!("{v:.1} {}", units[i])
 }
 
+/// Windows `canonicalize` returns verbatim `\\?\C:\...` paths, which Python's glob and
+/// many tools mishandle. Drop the prefix for plain drive paths short enough not to need it
+/// (as the `dunce` crate does); leave `\\?\UNC\...` and other forms alone.
+pub fn simplify_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+        if drive && rest.len() < 260 && !rest.contains(r"\.\") && !rest.contains(r"\..\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verbatim_drive_paths_are_simplified() {
+        use super::simplify_path;
+        use std::path::PathBuf;
+        assert_eq!(simplify_path(PathBuf::from(r"\\?\C:\data\x")), PathBuf::from(r"C:\data\x"));
+        assert_eq!(simplify_path(PathBuf::from(r"\\?\UNC\srv\share")), PathBuf::from(r"\\?\UNC\srv\share"));
+        assert_eq!(simplify_path(PathBuf::from("/Users/a/b")), PathBuf::from("/Users/a/b"));
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(simplify_path(PathBuf::from(&long)), PathBuf::from(&long));
+    }
+
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
