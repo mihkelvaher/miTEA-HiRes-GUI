@@ -110,6 +110,22 @@ pub fn inspect(root: &Path) -> InputSummary {
     summary
 }
 
+/// Whether 'spatial' holds a file upstream's `get_spatial_coors` tries: exactly
+/// tissue_positions_list.csv or tissue_positions.csv, else any *.txt, else any *.json.
+/// Other csv names are never read. scalefactors_json.json is in every Space Ranger
+/// 'spatial' folder and is not a position file, so it must not count (it made
+/// parquet-only Visium HD folders pass, failing only after hours of computing).
+fn has_coords_file(names: &[String]) -> bool {
+    names.iter().any(|n| {
+        // glob('*.txt') skips hidden files such as macOS '._x.txt'.
+        !n.starts_with('.')
+            && (n == "tissue_positions_list.csv"
+                || n == "tissue_positions.csv"
+                || n.ends_with(".txt")
+                || (n.ends_with(".json") && n != "scalefactors_json.json"))
+    })
+}
+
 fn inspect_spatial(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue>) {
     s.data_type = "spatial".into();
     s.format = "visium".into();
@@ -169,16 +185,16 @@ fn inspect_spatial(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue>) {
         let names: Vec<String> = fs::read_dir(&spatial)
             .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
             .unwrap_or_default();
-        let has_coords = names.iter().any(|n| {
-            n.starts_with("tissue_positions") && (n.ends_with(".csv") || n.ends_with(".txt"))
-        }) || names.iter().any(|n| n.ends_with(".json") || n.ends_with(".txt") || n.ends_with(".csv"));
-        if names.iter().any(|n| n.ends_with(".parquet")) && !has_coords {
-            issues.push(Issue::err(
-                "input",
-                "Only parquet tissue positions found (Visium HD). miTEA-HiRes reads csv/txt/json only.",
-            ));
-        } else if !has_coords {
-            issues.push(Issue::err("input", "No tissue position file (csv/txt/json) found in 'spatial'."));
+        if !has_coords_file(&names) {
+            let msg = if names.iter().any(|n| n.starts_with("tissue_positions") && n.ends_with(".gz")) {
+                "The tissue position file in 'spatial' is gzipped; miTEA-HiRes does not unzip it. Unzip it first."
+            } else if names.iter().any(|n| n.ends_with(".parquet")) {
+                "Only parquet tissue positions found (Visium HD). miTEA-HiRes reads csv/txt/json only."
+            } else {
+                "No tissue position file found in 'spatial' (tissue_positions_list.csv, tissue_positions.csv, \
+                 a .txt or a .json file)."
+            };
+            issues.push(Issue::err("input", msg));
         }
     }
 
@@ -200,6 +216,7 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
     // miTEA-HiRes globs only the top level of data_path.
     let mut by_ext: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut top_names = vec![];
+    let mut upper_ext = vec![];
     if let Ok(rd) = fs::read_dir(root) {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -209,6 +226,13 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
             }
             top_names.push(name.clone());
             let (_, ext) = split_ext(&name);
+            // Upstream finds files with glob('*.txt') etc., which matches the extension
+            // case-sensitively except on Windows: 'A.TXT' is invisible to it on macOS/Linux.
+            let n = name.strip_suffix(".gz").unwrap_or(&name);
+            if !cfg!(windows) && ["txt", "tsv", "mtx", "pkl"].contains(&ext.as_str()) && !n.ends_with(&format!(".{ext}")) {
+                upper_ext.push(name.clone());
+                continue;
+            }
             by_ext.entry(ext).or_default().push(p);
         }
     }
@@ -253,6 +277,14 @@ fn inspect_single_cell(root: &Path, s: &mut InputSummary, issues: &mut Vec<Issue
         ("none", vec![])
     };
     s.format = format.into();
+    if !upper_ext.is_empty() {
+        upper_ext.sort();
+        let msg = format!(
+            "miTEA-HiRes only finds lower-case extensions (.txt, .tsv, .mtx, .pkl), so it would not see: {}. Rename them.",
+            upper_ext.join(", ")
+        );
+        issues.push(if format == "none" { Issue::err("input", msg) } else { Issue::warn("input", msg) });
+    }
 
     // miTEA-HiRes unzips .gz to "<name without .gz>"; a plain and a gz copy count once.
     let unique: HashSet<String> = chosen
@@ -650,6 +682,23 @@ pub fn validate(
                     "preprocess",
                     "Files are gzipped and are only unzipped when preprocessing is on. Enable preprocessing or unzip them.",
                 ));
+            } else if s.format == "mtx" {
+                // The matrix is plain, but upstream also opens <prefix>_genes.tsv and
+                // <prefix>_barcodes.tsv by their plain names; .gz copies are not unzipped.
+                for (name, _) in &s.columns_per_matrix {
+                    let (stem, _) = split_ext(name);
+                    let Some(i) = stem.rfind('_') else { continue };
+                    for part in ["genes", "barcodes"] {
+                        let plain = format!("{}_{part}.tsv", &stem[..i]);
+                        if !root.join(&plain).is_file() && root.join(format!("{plain}.gz")).is_file() {
+                            v.push(Issue::err(
+                                "preprocess",
+                                format!("{plain} is only gzipped, and .gz files are only unzipped when preprocessing is on. \
+                                         Enable preprocessing or unzip it."),
+                            ));
+                        }
+                    }
+                }
             }
             if let Some((_, Some(n))) = s.columns_per_matrix.first() {
                 if *n > DEFAULT_SAMPLE_SIZE as usize {
@@ -808,6 +857,56 @@ mod tests {
         let s = inspect(&d);
         assert_eq!(s.data_type, "spatial");
         assert!(s.issues.iter().any(|i| i.message.contains("'spatial' folder")));
+    }
+
+    #[test]
+    fn spatial_coordinate_files_match_upstream() {
+        let d = tmpdir("coords");
+        write(&d.join("filtered_feature_bc_matrix/matrix.mtx"), "x");
+        write(&d.join("filtered_feature_bc_matrix/features.tsv"), "g\tG\n");
+        write(&d.join("filtered_feature_bc_matrix/barcodes.tsv"), "b1\n");
+        let coord_err = |d: &Path| inspect(d).issues.into_iter().any(|i| i.level == Level::Error && i.message.contains("tissue position"));
+        // Visium HD: parquet positions plus the scalefactors json every 'spatial' folder has.
+        write(&d.join("spatial/tissue_positions.parquet"), "x");
+        write(&d.join("spatial/scalefactors_json.json"), "{}");
+        assert!(coord_err(&d), "scalefactors_json.json is not a position file");
+        // A csv under another name is never read upstream.
+        write(&d.join("spatial/positions.csv"), "x");
+        assert!(coord_err(&d));
+        write(&d.join("spatial/tissue_positions.csv.gz"), "x");
+        assert!(inspect(&d).issues.iter().any(|i| i.message.contains("gzipped")));
+        write(&d.join("spatial/tissue_positions.csv"), "x");
+        assert!(!coord_err(&d));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn upper_case_extensions_are_invisible_upstream() {
+        let d = tmpdir("upper");
+        write(&d.join("A.TXT"), "\tc1\ng\t1\n");
+        let s = inspect(&d);
+        assert_eq!(s.format, "none");
+        assert!(s.issues.iter().any(|i| i.level == Level::Error && i.message.contains("A.TXT")), "{:?}", s.issues);
+        write(&d.join("b.txt"), "\tc1\ng\t1\n");
+        let s = inspect(&d);
+        assert_eq!((s.format.as_str(), s.matrix_count), ("txt", 1));
+        assert!(s.issues.iter().any(|i| i.level == Level::Warning && i.message.contains("A.TXT")));
+    }
+
+    #[test]
+    fn mtx_without_preprocessing_needs_plain_companions() {
+        let d = tmpdir("mtx-nopre");
+        write(&d.join("S_matrix.mtx"), "%%MatrixMarket\n");
+        write(&d.join("S_genes.tsv.gz"), "g\tG\n");
+        write(&d.join("S_barcodes.tsv"), "b1\n");
+        let inp = input(&d);
+        let mut p = RunParams::default();
+        p.preprocess = false;
+        let v = validate(&p, "ds", Some(&inp), None);
+        assert!(v.iter().any(|i| i.level == Level::Error && i.message.contains("S_genes.tsv is only gzipped")), "{v:?}");
+        p.preprocess = true;
+        let v = validate(&p, "ds", Some(&inp), None);
+        assert!(!v.iter().any(|i| i.message.contains("only gzipped")), "{v:?}");
     }
 
     #[test]
