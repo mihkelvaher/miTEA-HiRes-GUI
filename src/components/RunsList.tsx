@@ -45,7 +45,7 @@ export default function RunsList({ runs, progress, projectId, onRerun, env }: Pr
                   <strong>{r.datasetName}</strong> <span className="muted small">{r.inputName} · {r.dataType}</span>
                   {r.recipeName && <span className="chip">{r.recipeName}</span>}
                   {r.status === "running" && (
-                    <div className="progress"><div style={{ width: `${pct ?? 2}%` }} /><span>{pct !== null ? `${pct.toFixed(0)}% of microRNAs` : "loading / preprocessing…"}</span></div>
+                    <div className="progress"><div style={{ width: `${pct ?? 2}%` }} /><span>{pct !== null ? `${pct.toFixed(0)}% of cells/spots scored` : "loading / preprocessing…"}</span></div>
                   )}
                   {r.errorHint && <div className="err small">{r.errorHint}</div>}
                   {r.status === "interrupted" && <div className="warn small">The app was closed while this run was active; it did not finish.</div>}

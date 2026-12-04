@@ -150,10 +150,15 @@ pub fn kill_tree(pid: u32) {
     }
 }
 
+pub const ENTRY: &str = "import sys; sys.argv[0] = 'mitea-hires'; from mitea_hires.main import main; main()";
+
 pub fn mitea_args(input: &InputSet, dataset_name: &str, results_path: &Path, p: &RunParams) -> Vec<String> {
+    // `python -m mitea_hires.main` fails upstream (absl DuplicateFlagError: the package
+    // __init__ imports main, then runpy executes it again as __main__). Call the
+    // console-script entry point instead; works for every interpreter/venv layout.
     let mut a = vec![
-        "-m".into(),
-        "mitea_hires.main".into(),
+        "-c".into(),
+        ENTRY.into(),
         format!("--data_path={}", input.data_path),
         format!("--dataset_name={dataset_name}"),
         format!("--results_path={}", results_path.display()),
@@ -193,6 +198,9 @@ pub fn error_hint(log: &Path, exit: Option<i32>) -> Option<String> {
     let has = |s: &str| tail.iter().any(|l| l.contains(s));
     if let Some(l) = tail.iter().find(|l| l.contains("UsageError:")) {
         return Some(l.split("UsageError:").nth(1).unwrap_or(l).trim().to_string());
+    }
+    if has("get_xlmhg_stat() takes") {
+        return Some("xlmhg's C extension is missing. Settings → Python → “Install / update miTEA-HiRes” rebuilds it.".into());
     }
     if has("Cannot take a larger sample than population") {
         return Some("Sample size is larger than the number of cells in one of the files. Lower the sample size.".into());

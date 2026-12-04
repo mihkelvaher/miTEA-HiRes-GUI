@@ -448,6 +448,11 @@ pub fn validate(
         Some(env) if env.mitea_version.is_none() => {
             v.push(Issue::err("env", "miTEA-HiRes is not installed in the selected Python environment."))
         }
+        Some(env) if !env.xlmhg_compiled => v.push(Issue::err(
+            "env",
+            "xlmhg's compiled extension is missing; miTEA-HiRes crashes with its pure-Python fallback. \
+             Settings → Python → “Install / update miTEA-HiRes” rebuilds it (needs a C compiler).",
+        )),
         Some(env) if !env.version_ok => v.push(Issue::warn(
             "env",
             format!(

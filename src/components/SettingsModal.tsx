@@ -98,7 +98,7 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
                     <td><input type="radio" readOnly checked={p.path === s.pythonPath} /></td>
                     <td className="mono small">{p.path}{p.managed && <span className="chip">app-managed</span>}</td>
                     <td className={p.versionOk ? "" : "warn"}>{p.version}</td>
-                    <td>{p.miteaVersion ?? <span className="muted">—</span>}</td>
+                    <td>{p.miteaVersion ?? <span className="muted">—</span>}{p.miteaVersion && !p.xlmhgCompiled && <span className="chip error" title="xlmhg C extension missing">needs repair</span>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -118,6 +118,7 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
               Selected: Python {selected.version} · numpy {selected.numpy ?? "—"} · pandas {selected.pandas ?? "—"} ·
               {" "}{selected.cpuCount} CPUs · miTEA-HiRes {selected.miteaVersion ?? <b className="err">not installed</b>}
               {!selected.versionOk && <><br /><span className="warn">This Python version is outside 3.8–3.11.</span></>}
+              {selected.miteaVersion && !selected.xlmhgCompiled && <><br /><span className="err">xlmhg C extension missing — runs will crash. Click “Install / update miTEA-HiRes” to rebuild it (needs Xcode Command Line Tools on macOS / MSVC Build Tools on Windows).</span></>}
             </p>
           )}
           {baseCandidates.length > 0 && !found?.some((p) => p.miteaVersion) && (

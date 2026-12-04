@@ -117,6 +117,9 @@ fn setup_env(app: AppHandle, state: S, base_python: String, upgrade_only: bool) 
     steps.push(("Install miTEA-HiRes".into(), target_py.clone(), vec![
         "-m".into(), "pip".into(), "install".into(), "--upgrade".into(), "mitea-hires".into(),
     ]));
+    steps.push(("Build xlmhg C extension (needs a C compiler)".into(), target_py.clone(), vec![
+        "-c".into(), python::FIX_XLMHG.into(),
+    ]));
 
     let gid = group.clone();
     std::thread::spawn(move || {

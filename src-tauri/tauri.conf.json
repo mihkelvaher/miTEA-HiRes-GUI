@@ -5,7 +5,7 @@
   "identifier": "app.mitea.hires.gui",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:1437",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },

@@ -45,7 +45,7 @@ export interface CommandEntry {
 export interface PythonEnv {
   path: string; version: string | null; versionOk: boolean; miteaVersion: string | null;
   miteaDir: string | null; numpy: string | null; pandas: string | null; cpuCount: number | null;
-  managed: boolean; error: string | null;
+  managed: boolean; xlmhgCompiled: boolean; error: string | null;
 }
 
 export const DEFAULT_PARAMS: RunParams = {

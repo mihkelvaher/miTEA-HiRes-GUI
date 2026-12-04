@@ -70,7 +70,7 @@ export default function App() {
   }
 
   const project = projects.find((p) => p.id === current) ?? null;
-  const envOk = !!env && !env.error && !!env.miteaVersion;
+  const envOk = !!env && !env.error && !!env.miteaVersion && env.xlmhgCompiled;
 
   return (
     <div className={`app ${logOpen ? "with-log" : ""}`}>
@@ -78,7 +78,7 @@ export default function App() {
         <div className="brand">miTEA-HiRes</div>
         <button className={`env-badge ${envOk ? "ok" : "bad"}`} onClick={() => setShowSettings(true)}
           title={env?.path ?? "No Python selected"}>
-          {envOk ? `miTEA ${env!.miteaVersion} · Py ${env!.version}` : env?.error ? "Python error" : env ? "miTEA-HiRes not installed" : "Set up Python"}
+          {envOk ? `miTEA ${env!.miteaVersion} · Py ${env!.version}` : env?.error ? "Python error" : env?.miteaVersion ? "Environment needs repair" : env ? "miTEA-HiRes not installed" : "Set up Python"}
         </button>
 
         <h3>Projects</h3>

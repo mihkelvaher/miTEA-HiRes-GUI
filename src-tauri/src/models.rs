@@ -211,5 +211,8 @@ pub struct PythonEnv {
     pub pandas: Option<String>,
     pub cpu_count: Option<u32>,
     pub managed: bool,
+    /// xlmhg's compiled extension imports. Its pure-Python fallback is broken
+    /// (signature mismatch) in xlmhg 2.5.4, so runs fail without it.
+    pub xlmhg_compiled: bool,
     pub error: Option<String>,
 }
