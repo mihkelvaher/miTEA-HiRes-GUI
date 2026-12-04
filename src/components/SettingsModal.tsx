@@ -14,18 +14,22 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
   const [info, setInfo] = useState<{ managedPython: string; os: string } | null>(null);
   const [uv, setUv] = useState(true);
   const [advanced, setAdvanced] = useState(false);
+  const [pyText, setPyText] = useState(settings.pythonPath ?? "");
+  const [pyError, setPyError] = useState<string | null>(null);
 
   useEffect(() => {
     api.pathInfo().then(setInfo);
     api.hasUv().then(setUv);
+    // Setup keeps running when this window is closed; show it again when reopened.
+    api.setupStatus().then((id) => id && setBusy("Setup is still running…"));
     detect();
     const un = listen<{ ok: boolean; python: string }>("setup-finished", async ({ payload }) => {
       setBusy(null);
       if (payload.ok) {
         toast("miTEA-HiRes installed", "ok");
-        const next = { ...s, pythonPath: payload.python };
-        setS(next);
-        try { onSaved(await api.setSettings(next)); } catch (e) { toast(errMsg(e), "error"); }
+        // The backend already selected the new interpreter; keep the other unsaved edits in this form.
+        setS((cur) => ({ ...cur, pythonPath: payload.python }));
+        setPyText(payload.python);
         detect();
       } else toast("Setup failed – see the command log for details", "error");
     });
@@ -46,24 +50,49 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
     const f = await open({ multiple: false });
     if (f) choose(f as string);
   }
-  function choose(path: string) {
-    setS({ ...s, pythonPath: path });
-    setProbe(found?.find((x) => x.path === path) ?? null);
+  /** Select an interpreter. Ones not in the scan (browsed or typed) are probed so a
+   *  non-Python file, a folder or a broken venv is reported here, not at run time. */
+  /** Returns the interpreter to use (null = none), or undefined if it is unusable. */
+  async function choose(path: string): Promise<string | null | undefined> {
+    path = path.trim();
+    setPyText(path);
+    setPyError(null);
+    if (!path) { setS((cur) => ({ ...cur, pythonPath: null })); setProbe(null); return null; }
+    const known = found?.find((x) => x.path === path);
+    if (known) { setS((cur) => ({ ...cur, pythonPath: path })); setProbe(known); return path; }
+    try {
+      const env = await api.probePython(path);
+      setS((cur) => ({ ...cur, pythonPath: env.path }));
+      setPyText(env.path);
+      setProbe(env);
+      if (env.error) { setPyError(`This does not run as Python: ${env.error}`); return undefined; }
+      return env.path;
+    } catch (e) { setPyError(errMsg(e)); setProbe(null); return undefined; }
   }
 
   async function saveAndClose() {
-    try { onSaved(await api.setSettings(s)); onClose(); } catch (e) { toast(errMsg(e), "error"); }
+    let next = s;
+    // A path typed but not yet confirmed (Save clicked straight from the field) is checked first.
+    if (pyText.trim() !== (s.pythonPath ?? "")) {
+      const py = await choose(pyText);
+      if (py === undefined) return;
+      next = { ...s, pythonPath: py };
+    } else if (pyError) { toast(pyError, "error"); return; }
+    try { onSaved(await api.setSettings(next)); onClose(); } catch (e) { toast(errMsg(e), "error"); }
   }
 
   async function autoSetup() {
+    if (busy) return;
     setBusy("Setting up: downloading Python 3.10 and installing miTEA-HiRes. This takes a few minutes the first time…");
     try { await api.autoSetup(); } catch (e) { setBusy(null); toast(errMsg(e), "error"); }
   }
 
   async function setup(upgradeOnly: boolean) {
     const base = s.pythonPath;
+    if (busy) return;
     if (!base) { toast("Pick a base Python 3.8–3.10 first", "warn"); return; }
-    const sel = found?.find((x) => x.path === base);
+    if (pyError) { toast(pyError, "error"); return; }
+    const sel = selected;
     if (!upgradeOnly && sel && !sel.versionOk) {
       if (!confirm(`Python ${sel.version} is outside 3.8–3.10; miTEA-HiRes' pinned numpy/pandas will likely fail to install. Continue?`)) return;
     }
@@ -121,7 +150,7 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
               <tbody>
                 {found.length === 0 && <tr><td colSpan={4} className="muted">No Python found.</td></tr>}
                 {found.map((p) => (
-                  <tr key={p.path} className={p.path === s.pythonPath ? "sel" : ""} onClick={() => choose(p.path)}>
+                  <tr key={p.path} className={p.path === s.pythonPath ? "sel" : ""} onClick={() => { if (!busy) choose(p.path); }}>
                     <td><input type="radio" readOnly checked={p.path === s.pythonPath} /></td>
                     <td className="mono small">{p.path}{p.managed && <span className="chip">app-managed</span>}</td>
                     <td className={p.versionOk ? "" : "warn"}>{p.version}</td>
@@ -131,6 +160,13 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
               </tbody>
             </table>
           )}
+          <div className="row">
+            <input className="grow mono small" value={pyText} placeholder="Path to a python executable (or a venv folder)"
+              onChange={(e) => { setPyText(e.target.value); setPyError(null); }}
+              onBlur={() => { if (pyText.trim() !== (s.pythonPath ?? "")) choose(pyText); }}
+              onKeyDown={(e) => { if (e.key === "Enter") choose(pyText); }} />
+          </div>
+          {pyError && <p className="err small">{pyError}</p>}
           <div className="row">
             <button onClick={pickPython}>Browse for interpreter…</button>
             <button onClick={() => setup(false)} disabled={!!busy || !s.pythonPath || !!selected?.managed}
@@ -151,7 +187,7 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
 
         <div className="row end">
           <button className="ghost" onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={saveAndClose}>Save</button>
+          <button className="primary" onClick={saveAndClose} disabled={!s.workspaceDir.trim()}>Save</button>
         </div>
       </div>
     </div>

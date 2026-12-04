@@ -30,6 +30,19 @@ export default function ProjectView(props: Props) {
   const [progress, setProgress] = useState<Record<string, number>>({});
   const [copyMode, setCopyMode] = useState(settings.copyInputs);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [badFields, setBadFields] = useState<Record<string, string>>({});
+  const [starting, setStarting] = useState(false);
+  // Bumped when params are replaced wholesale (recipe, reset, reuse) so number fields drop half-typed text.
+  const [formKey, setFormKey] = useState(0);
+  const onInvalid = useCallback((field: string, message: string | null) => {
+    setBadFields((b) => {
+      if ((b[field] ?? null) === message) return b;
+      const c = { ...b };
+      if (message) c[field] = message; else delete c[field];
+      return c;
+    });
+  }, []);
+  const replaceParams = (p: RunParams) => { setParams(p); setFormKey((k) => k + 1); };
 
   const refreshInputs = useCallback(async () => setInputs(await api.listInputs(project.id)), [project.id]);
   const refreshRuns = useCallback(async () => setRuns(await api.listRuns(project.id)), [project.id]);
@@ -73,13 +86,13 @@ export default function ProjectView(props: Props) {
     setAdding(copyMode ? "Copying data into project…" : "Inspecting…");
     try {
       const added = await api.addInputs(project.id, paths, copyMode);
-      await refreshInputs();
       setSelected(added.map((a) => a.id));
       const errs = added.flatMap((a) => a.summary.issues.filter((i) => i.level === "error"));
       toast(`Added ${added.length} input set${added.length > 1 ? "s" : ""}${errs.length ? ` — ${errs.length} problem(s) found` : ""}`,
         errs.length ? "warn" : "ok");
     } catch (e) { toast(errMsg(e), "error"); }
-    finally { setAdding(null); }
+    // Also after an error: inputs added before a later copy failed must still show up.
+    finally { setAdding(null); refreshInputs(); }
   }
   addRef.current = addPaths;
 
@@ -89,10 +102,15 @@ export default function ProjectView(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.recipeToApply]);
 
+  // A recipe deleted from the sidebar must not stay selected here (“Update recipe” would recreate it).
+  useEffect(() => {
+    if (recipe && !recipes.some((r) => r.id === recipe.id)) setRecipe(null);
+  }, [recipes, recipe]);
+
   function applyRecipe(r: Recipe | null) {
     setRecipe(r);
     if (r) {
-      setParams(normParams({ ...DEFAULT_PARAMS, ...r.params }));
+      replaceParams(normParams({ ...DEFAULT_PARAMS, ...r.params }));
       const types = new Set(inputs.filter((i) => selected.includes(i.id)).map((i) => i.summary.dataType));
       if (r.dataType && types.size && !types.has(r.dataType as never))
         toast(`Recipe "${r.name}" was made for ${r.dataType} data; the selection is ${[...types].join(", ")}.`, "warn");
@@ -106,15 +124,17 @@ export default function ProjectView(props: Props) {
 
   // debounced validation of every selected input (or params alone)
   useEffect(() => {
+    let stale = false;
     const t = setTimeout(async () => {
       const out: Record<string, Issue[]> = {};
       try {
         if (selectedInputs.length === 0) out["_"] = await api.validateRun(project.id, null, "preview", params);
         for (const i of selectedInputs) out[i.id] = await api.validateRun(project.id, i.id, datasetName(i), params);
       } catch (e) { out["_"] = [{ level: "error", field: "input", message: errMsg(e) }]; }
-      setIssues(out);
+      // A slower, older validation must not overwrite the result for the current settings.
+      if (!stale) setIssues(out);
     }, 250);
-    return () => clearTimeout(t);
+    return () => { stale = true; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params, selectedInputs, names, env, project.id]);
 
@@ -125,30 +145,37 @@ export default function ProjectView(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedInputs, names]);
 
-  const errorCount = Object.values(issues).flat().filter((i) => i.level === "error").length + dupNames.length;
+  const errorCount = Object.values(issues).flat().filter((i) => i.level === "error").length + dupNames.length
+    + Object.keys(badFields).length;
   const recipeModified = recipe ? !sameParams(recipe.params, params) : false;
   const busyRun = runs.some((r) => r.status === "running" || r.status === "queued");
 
   async function startRuns() {
-    if (!selectedInputs.length) return;
+    if (!selectedInputs.length || starting) return;
     const mixed = new Set(selectedInputs.map((i) => i.summary.dataType)).size > 1;
     if (mixed && !confirm("The selection mixes single-cell and spatial data. Type-specific settings only apply where relevant. Continue?")) return;
+    setStarting(true);
     try {
       const created = await api.startRuns(project.id,
         selectedInputs.map((i) => ({ inputId: i.id, datasetName: datasetName(i) })),
         normParams(params), recipe && !recipeModified ? recipe.id : null);
       toast(`${created.length} run${created.length > 1 ? "s" : ""} queued${busyRun ? " (after the current run)" : ""}`, "ok");
     } catch (e) { toast(errMsg(e), "error"); }
+    finally { setStarting(false); }
   }
 
   async function saveRecipe(asNew: boolean) {
+    if (Object.keys(badFields).length) { toast(`Fix the highlighted number field first: ${Object.values(badFields)[0]}`, "error"); return; }
     let name = recipe?.name ?? "";
     let description = recipe?.description ?? "";
     if (asNew || !recipe) {
       const n = prompt("Recipe name", recipe ? `${recipe.name} (copy)` : "");
-      if (!n) return;
+      if (n === null) return;
+      if (!n.trim()) { toast("Recipe name is required.", "error"); return; }
       name = n;
-      description = prompt("Short description (optional)", "") ?? "";
+      const d = prompt("Short description (optional)", "");
+      if (d === null) return;
+      description = d;
     }
     const types = [...new Set(selectedInputs.map((i) => i.summary.dataType))];
     try {
@@ -174,18 +201,18 @@ export default function ProjectView(props: Props) {
 
   async function renameInput(i: InputSet) {
     const n = prompt("Input name", i.name);
-    if (!n) return;
+    if (n === null || n === i.name) return;
     try { await api.renameInput(project.id, i.id, n); refreshInputs(); } catch (e) { toast(errMsg(e), "error"); }
   }
 
   async function renameProject() {
     const n = prompt("Project name", project.name);
-    if (!n) return;
+    if (n === null || n === project.name) return;
     try { await api.updateProject({ ...project, name: n }); props.onProjectChanged(); } catch (e) { toast(errMsg(e), "error"); }
   }
 
   function rerun(r: RunRecord) {
-    setParams(normParams({ ...DEFAULT_PARAMS, ...r.params }));
+    replaceParams(normParams({ ...DEFAULT_PARAMS, ...r.params }));
     setRecipe(recipes.find((x) => x.id === r.recipeId) ?? null);
     if (inputs.some((i) => i.id === r.inputId)) {
       setSelected([r.inputId]);
@@ -200,7 +227,9 @@ export default function ProjectView(props: Props) {
       <header className="project-head">
         <h1 onDoubleClick={renameProject} title="Double-click to rename">{project.name}</h1>
         <div className="row">
-          <button className="ghost" onClick={async () => api.openPath(await api.projectDir(project.id))}>Open project folder</button>
+          <button className="ghost" onClick={async () => {
+            try { await api.openPath(await api.projectDir(project.id)); } catch (e) { toast(errMsg(e), "error"); }
+          }}>Open project folder</button>
         </div>
       </header>
 
@@ -262,8 +291,11 @@ export default function ProjectView(props: Props) {
                     </details>
                     <div className="row">
                       <button onClick={() => renameInput(i)}>Rename</button>
-                      <button onClick={async () => { await api.reinspectInput(project.id, i.id); refreshInputs(); }}>Re-check files</button>
-                      <button onClick={() => api.revealPath(i.dataPath)}>Reveal</button>
+                      <button onClick={async () => {
+                        try { await api.reinspectInput(project.id, i.id); } catch (e) { toast(errMsg(e), "error"); }
+                        refreshInputs();
+                      }}>Re-check files</button>
+                      <button onClick={() => api.revealPath(i.dataPath).catch((e) => toast(errMsg(e), "error"))}>Reveal</button>
                       <button className="danger" onClick={() => removeInput(i)}>Remove</button>
                     </div>
                   </div>
@@ -284,7 +316,7 @@ export default function ProjectView(props: Props) {
           {recipe && recipeModified && <span className="chip warning" title="Settings differ from the recipe">modified</span>}
           {recipe && recipeModified && <button onClick={() => saveRecipe(false)}>Update recipe</button>}
           <button onClick={() => saveRecipe(true)}>Save as recipe…</button>
-          <button className="ghost" onClick={() => { setParams(DEFAULT_PARAMS); setRecipe(null); }}>Reset</button>
+          <button className="ghost" onClick={() => { replaceParams(DEFAULT_PARAMS); setRecipe(null); }}>Reset</button>
         </div>
 
         {selectedInputs.length > 0 && (
@@ -300,12 +332,13 @@ export default function ProjectView(props: Props) {
           </div>
         )}
 
-        <RunForm params={params} onChange={setParams} inputs={selectedInputs} issues={issues} env={env} />
+        <RunForm key={formKey} params={params} onChange={setParams} inputs={selectedInputs} issues={issues} env={env}
+          onInvalid={onInvalid} />
 
         <div className="row end">
           {selectedInputs.length === 0 && <span className="muted small">Select inputs above to run.</span>}
           {errorCount > 0 && selectedInputs.length > 0 && <span className="err small">{errorCount} problem(s) must be fixed before running</span>}
-          <button className="primary" disabled={!selectedInputs.length || errorCount > 0} onClick={startRuns}>
+          <button className="primary" disabled={!selectedInputs.length || errorCount > 0 || starting} onClick={startRuns}>
             Run{selectedInputs.length > 1 ? ` on ${selectedInputs.length} inputs` : ""}{recipe && !recipeModified ? ` with “${recipe.name}”` : ""}
           </button>
         </div>

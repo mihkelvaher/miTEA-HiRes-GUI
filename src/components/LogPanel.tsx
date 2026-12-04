@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, CommandEntry, duration } from "../api";
+import { api, CommandEntry, duration, errMsg } from "../api";
 import { toast } from "./Toast";
 
+const MAX_SHOWN = 300;
 const ICON: Record<string, string> = { running: "◌", succeeded: "✓", failed: "✕", cancelled: "■", done: "✓" };
 
 /** Side panel: every command the app ran (env checks, installs, copies, runs), persisted per project. */
@@ -15,7 +16,9 @@ export default function LogPanel({ projectId }: { projectId: string | null }) {
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    api.listCommands(projectId).then(setEntries);
+    let alive = true;
+    // Ignore a slow answer for the previously shown project.
+    api.listCommands(projectId).then((xs) => alive && setEntries(xs)).catch(() => {});
     const u1 = listen<CommandEntry>("command-log", ({ payload }) => {
       if (payload.projectId && payload.projectId !== projectId) return;
       setEntries((xs) => {
@@ -30,12 +33,14 @@ export default function LogPanel({ projectId }: { projectId: string | null }) {
         return { ...l, [payload.jobId]: lines.slice(-300) };
       });
     });
-    return () => { u1.then((f) => f()); u2.then((f) => f()); };
+    return () => { alive = false; u1.then((f) => f()); u2.then((f) => f()); };
   }, [projectId]);
 
   useEffect(() => { bottom.current?.scrollIntoView({ block: "end" }); }, [entries.length]);
 
-  const shown = entries.filter((e) => filter === "all" || e.kind === filter);
+  const matching = entries.filter((e) => filter === "all" || e.kind === filter);
+  // Rendering thousands of entries makes the whole window sluggish; the files keep everything.
+  const shown = matching.slice(-MAX_SHOWN);
 
   async function toggle(e: CommandEntry) {
     if (open === e.id) { setOpen(null); return; }
@@ -64,7 +69,8 @@ export default function LogPanel({ projectId }: { projectId: string | null }) {
         </select>
       </div>
       <div className="logpanel-body">
-        {shown.length === 0 && <p className="muted small">Commands the app runs show up here and are saved with the project.</p>}
+        {shown.length === 0 && <p className="muted small">{entries.length ? "No commands of this kind yet." : "Commands the app runs show up here and are saved with the project."}</p>}
+        {matching.length > shown.length && <p className="muted small">Showing the last {MAX_SHOWN} of {matching.length} commands.</p>}
         {shown.map((e) => (
           <div key={e.id} className={`cmd ${e.status}`}>
             <div className="cmd-head" onClick={() => toggle(e)}>
@@ -83,7 +89,7 @@ export default function LogPanel({ projectId }: { projectId: string | null }) {
               </pre>
             )}
             {open === e.id && e.logFile && (
-              <button className="link small" onClick={() => api.openPath(e.logFile!)}>Open full log</button>
+              <button className="link small" onClick={() => api.openPath(e.logFile!).catch((err) => toast(errMsg(err), "error"))}>Open full log</button>
             )}
           </div>
         ))}

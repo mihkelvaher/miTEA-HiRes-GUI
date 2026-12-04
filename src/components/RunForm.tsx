@@ -4,9 +4,57 @@ import { InputSet, Issue, PythonEnv, RunParams } from "../api";
 interface Props {
   params: RunParams; onChange: (p: RunParams) => void; inputs: InputSet[];
   issues: Record<string, Issue[]>; env: PythonEnv | null;
+  /** Called with a field name and a message while its text is not a usable number (null once fixed). */
+  onInvalid: (field: string, message: string | null) => void;
 }
 
-export default function RunForm({ params, onChange, inputs, issues, env }: Props) {
+const U32_MAX = 4294967295;
+
+/** Parse a number field. Returns the value, or a message saying what is wrong with the text. */
+function parseNum(text: string, o: { integer?: boolean; min?: number; optional?: boolean }): { value: number | null } | { error: string } {
+  const t = text.trim();
+  if (t === "") return o.optional ? { value: null } : { error: "Enter a number." };
+  const n = Number(t);
+  if (!Number.isFinite(n)) return { error: `“${t}” is not a number.` };
+  if (o.integer && !Number.isInteger(n)) return { error: "Enter a whole number." };
+  if (o.min !== undefined && n < o.min) return { error: `Must be at least ${o.min}.` };
+  if (o.integer && n > U32_MAX) return { error: "That number is too large." };
+  return { value: n };
+}
+
+/** Text input for a number. Keeps what the user typed, shows why it is invalid, and only
+ *  passes valid values on, so an empty or garbled field never turns into NaN / null / 0. */
+function NumField(props: {
+  name: string; value: number | null; onChange: (v: number | null) => void; onInvalid: Props["onInvalid"];
+  integer?: boolean; min?: number; optional?: boolean; placeholder?: string; disabled?: boolean;
+}) {
+  const { name, value, onChange, onInvalid } = props;
+  const [text, setText] = useState(value === null ? "" : String(value));
+  const [error, setError] = useState<string | null>(null);
+  // Follow outside changes (recipe applied, reset), unless they are just our own value echoed back.
+  useEffect(() => {
+    const r = parseNum(text, props);
+    if (!("value" in r) || r.value !== value) { setText(value === null ? "" : String(value)); setError(null); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+  useEffect(() => { onInvalid(name, error); }, [name, error, onInvalid]);
+  useEffect(() => () => onInvalid(name, null), [name, onInvalid]);
+  return (
+    <>
+      <input type="text" inputMode={props.integer ? "numeric" : "decimal"} value={text} placeholder={props.placeholder}
+        disabled={props.disabled} className={error ? "invalid" : undefined}
+        onChange={(e) => {
+          setText(e.target.value);
+          const r = parseNum(e.target.value, props);
+          if ("error" in r) setError(r.error);
+          else { setError(null); if (r.value !== value) onChange(r.value); }
+        }} />
+      {error && <ul className="issues"><li className="error">{error}</li></ul>}
+    </>
+  );
+}
+
+export default function RunForm({ params, onChange, inputs, issues, env, onInvalid }: Props) {
   const set = <K extends keyof RunParams>(k: K, v: RunParams[K]) => onChange({ ...params, [k]: v });
   const types = new Set(inputs.map((i) => i.summary.dataType));
   const showSingle = inputs.length === 0 || types.has("scRNAseq");
@@ -60,8 +108,8 @@ export default function RunForm({ params, onChange, inputs, issues, env }: Props
         </label>
 
         <label>CPUs
-          <input type="number" min={1} max={env?.cpuCount ?? undefined} placeholder={`all${env?.cpuCount ? ` (${env.cpuCount})` : ""}`}
-            value={params.cpus ?? ""} onChange={(e) => set("cpus", e.target.value === "" ? null : Math.max(0, parseInt(e.target.value) || 0))} />
+          <NumField name="cpus" integer min={1} optional value={params.cpus} onInvalid={onInvalid}
+            placeholder={`all${env?.cpuCount ? ` (${env.cpuCount})` : ""}`} onChange={(v) => set("cpus", v)} />
           <Iss f="cpus" />
         </label>
       </div>
@@ -99,8 +147,8 @@ export default function RunForm({ params, onChange, inputs, issues, env }: Props
               Preprocess (unzip, merge all files, sample cells)
             </label>
             <label>Cells to sample
-              <input type="number" min={1} disabled={!params.preprocess} value={params.sampleSize}
-                onChange={(e) => set("sampleSize", Math.max(0, parseInt(e.target.value) || 0))} />
+              <NumField name="sampleSize" integer min={1} disabled={!params.preprocess} value={params.sampleSize}
+                onInvalid={onInvalid} onChange={(v) => set("sampleSize", v ?? 0)} />
             </label>
           </div>
           <Iss f="preprocess" />
@@ -113,13 +161,13 @@ export default function RunForm({ params, onChange, inputs, issues, env }: Props
           <legend>Spatial</legend>
           <div className="grid">
             <label>Activity p-value threshold
-              <input type="number" step="any" min={0} max={1} value={params.thresh}
-                onChange={(e) => set("thresh", parseFloat(e.target.value))} />
+              <NumField name="thresh" value={params.thresh} onInvalid={onInvalid} placeholder="0.00001"
+                onChange={(v) => set("thresh", v ?? 0)} />
               <Iss f="thresh" />
             </label>
             <label>Drop spots with fewer reads than
-              <input type="number" min={0} placeholder="no filtering" value={params.filterSpots ?? ""}
-                onChange={(e) => set("filterSpots", e.target.value === "" ? null : Math.max(0, parseInt(e.target.value) || 0))} />
+              <NumField name="filterSpots" integer min={0} optional placeholder="no filtering" value={params.filterSpots}
+                onInvalid={onInvalid} onChange={(v) => set("filterSpots", v)} />
               <Iss f="filterSpots" />
             </label>
           </div>

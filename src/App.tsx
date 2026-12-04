@@ -33,7 +33,11 @@ export default function App() {
     refreshProjects();
     refreshRecipes();
     refreshEnv();
-    const un = listen<{ ok: boolean }>("setup-finished", () => refreshEnv(true));
+    // Setup selects the new interpreter in the backend, also when Settings was closed meanwhile.
+    const un = listen<{ ok: boolean }>("setup-finished", () => {
+      api.getSettings().then(setSettings).catch(() => {});
+      refreshEnv(true);
+    });
     return () => { un.then((f) => f()); };
   }, [refreshProjects, refreshRecipes, refreshEnv]);
 
@@ -84,11 +88,13 @@ export default function App() {
         <h3>Projects</h3>
         <ul className="nav">
           {projects.map((p) => (
-            <li key={p.id} className={p.id === current ? "active" : ""} onClick={() => setCurrent(p.id)}>{p.name}</li>
+            <li key={p.id} className={p.id === current ? "active" : ""} onClick={() => setCurrent(p.id)} title={p.name}>
+              <span className="grow ellip">{p.name}</span>
+            </li>
           ))}
         </ul>
         <form className="row" onSubmit={(e) => { e.preventDefault(); createProject(); }}>
-          <input placeholder="New project…" value={newName} onChange={(e) => setNewName(e.target.value)} />
+          <input placeholder="New project…" value={newName} maxLength={100} onChange={(e) => setNewName(e.target.value)} />
           <button disabled={!newName.trim()}>+</button>
         </form>
 
@@ -97,7 +103,7 @@ export default function App() {
           {recipes.length === 0 && <li className="muted small">Save run settings as a recipe to reuse them.</li>}
           {recipes.map((r) => (
             <li key={r.id} title={r.description || r.name}>
-              <span className="grow" onClick={() => project ? setRecipeToApply(r) : toast("Open a project first", "warn")}>{r.name}</span>
+              <span className="grow ellip" onClick={() => project ? setRecipeToApply(r) : toast("Open a project first", "warn")}>{r.name}</span>
               <span className="chip">{r.dataType ?? "any"}</span>
               <button className="icon" title="Export" onClick={() => exportRecipe(r)}>⇪</button>
               <button className="icon" title="Delete" onClick={() => deleteRecipe(r)}>✕</button>

@@ -58,6 +58,8 @@ export const api = {
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
   detectPythons: () => invoke<PythonEnv[]>("detect_pythons"),
   getEnv: (refresh = false) => invoke<PythonEnv | null>("get_env", { refresh }),
+  probePython: (path: string) => invoke<PythonEnv>("probe_python", { path }),
+  setupStatus: () => invoke<string | null>("setup_status"),
   autoSetup: () => invoke<string>("auto_setup"),
   hasUv: () => invoke<boolean>("has_uv"),
   setupEnv: (basePython: string, upgradeOnly: boolean) => invoke<string>("setup_env", { basePython, upgradeOnly }),
@@ -112,13 +114,23 @@ export function errMsg(e: unknown) {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
 }
 
+const isNum = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+const strList = (x: unknown) => Array.isArray(x) ? x.filter((m): m is string => typeof m === "string").map((m) => m.trim()).filter(Boolean) : [];
+
+/** Canonical form of params. Also repairs values from old drafts, recipes or runs
+ *  (e.g. a null threshold left by an emptied number field) so they never reach the backend. */
 export function normParams(p: RunParams): RunParams {
   return {
-    species: p.species, mirFigures: p.mirFigures,
-    mirList: p.mirList.map((m) => m.trim()).filter(Boolean),
-    populations: p.populations.map((m) => m.trim()).filter(Boolean),
-    preprocess: p.preprocess, sampleSize: p.sampleSize, thresh: p.thresh,
-    filterSpots: p.filterSpots ?? null, cpus: p.cpus ?? null, debug: p.debug,
+    species: typeof p.species === "string" ? p.species : DEFAULT_PARAMS.species,
+    mirFigures: typeof p.mirFigures === "string" ? p.mirFigures : DEFAULT_PARAMS.mirFigures,
+    mirList: strList(p.mirList),
+    populations: strList(p.populations),
+    preprocess: typeof p.preprocess === "boolean" ? p.preprocess : DEFAULT_PARAMS.preprocess,
+    sampleSize: isNum(p.sampleSize) && Number.isInteger(p.sampleSize) && p.sampleSize >= 0 ? p.sampleSize : DEFAULT_PARAMS.sampleSize,
+    thresh: isNum(p.thresh) ? p.thresh : DEFAULT_PARAMS.thresh,
+    filterSpots: isNum(p.filterSpots) && Number.isInteger(p.filterSpots) && p.filterSpots >= 0 ? p.filterSpots : null,
+    cpus: isNum(p.cpus) && Number.isInteger(p.cpus) && p.cpus >= 0 ? p.cpus : null,
+    debug: p.debug === true,
   };
 }
 

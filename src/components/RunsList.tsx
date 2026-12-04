@@ -9,6 +9,7 @@ interface Props {
 
 export default function RunsList({ runs, progress, projectId, onRerun, env }: Props) {
   const [logFor, setLogFor] = useState<RunRecord | null>(null);
+  const [stopping, setStopping] = useState<Record<string, boolean>>({});
   const [, tick] = useState(0);
   useEffect(() => {
     if (!runs.some((r) => r.status === "running")) return;
@@ -20,8 +21,12 @@ export default function RunsList({ runs, progress, projectId, onRerun, env }: Pr
 
   async function cancel(r: RunRecord) {
     if (r.status === "running" && !confirm(`Stop "${r.datasetName}"? Partial results stay in its output folder.`)) return;
-    try { await api.cancelRun(projectId, r.id); } catch (e) { toast(errMsg(e), "error"); }
+    setStopping((s) => ({ ...s, [r.id]: true }));
+    try { await api.cancelRun(projectId, r.id); }
+    catch (e) { toast(errMsg(e), "error"); setStopping((s) => ({ ...s, [r.id]: false })); }
   }
+
+  const tryOpen = (p: Promise<void>) => p.catch((e) => toast(errMsg(e), "error"));
 
   function copyCli(r: RunRecord) {
     const q = (s: string) => /^[\w\-./=:,@+%]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
@@ -52,9 +57,11 @@ export default function RunsList({ runs, progress, projectId, onRerun, env }: Pr
                 </td>
                 <td className="muted small nowrap">{new Date(r.created).toLocaleString()}<br />{duration(r.started, r.ended)}</td>
                 <td className="nowrap actions">
-                  {(r.status === "running" || r.status === "queued") && <button onClick={() => cancel(r)}>Stop</button>}
-                  {report && <button className="primary" onClick={() => api.openPath(join(r.resultsDir, report))}>Report</button>}
-                  {r.outputs.length > 0 && <button onClick={() => api.revealPath(r.resultsDir)}>Results</button>}
+                  {(r.status === "running" || r.status === "queued") && (
+                    <button disabled={stopping[r.id]} onClick={() => cancel(r)}>{stopping[r.id] ? "Stopping…" : "Stop"}</button>
+                  )}
+                  {report && <button className="primary" onClick={() => tryOpen(api.openPath(join(r.resultsDir, report)))}>Report</button>}
+                  {r.outputs.length > 0 && <button onClick={() => tryOpen(api.revealPath(r.resultsDir))}>Results</button>}
                   <button onClick={() => setLogFor(r)}>Log</button>
                   <button onClick={() => onRerun(r)} title="Load these settings into the form">Reuse</button>
                   <button className="icon" title="Copy equivalent command line" onClick={() => copyCli(r)}>⧉</button>
@@ -73,7 +80,8 @@ function LogModal({ run, onClose }: { run: RunRecord; onClose: () => void }) {
   const [text, setText] = useState("");
   useEffect(() => {
     let alive = true;
-    const load = () => api.readTextTail(run.logFile).then((t) => alive && setText(t)).catch(() => alive && setText("(no log yet)"));
+    const load = () => api.readTextTail(run.logFile).then((t) => alive && setText(t))
+      .catch(() => alive && setText(run.status === "queued" ? "(no log yet: the run has not started)" : "(log file not found: it may have been moved or deleted)"));
     load();
     const t = setInterval(load, 2000);
     return () => { alive = false; clearInterval(t); };
@@ -82,7 +90,7 @@ function LogModal({ run, onClose }: { run: RunRecord; onClose: () => void }) {
     <div className="modal-bg" onClick={onClose}>
       <div className="modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="row"><h3 className="grow">{run.datasetName} — log</h3>
-          <button onClick={() => api.openPath(run.logFile)}>Open file</button>
+          <button onClick={() => api.openPath(run.logFile).catch((e) => toast(errMsg(e), "error"))}>Open file</button>
           <button onClick={onClose}>Close</button></div>
         <pre className="logview">{text}</pre>
       </div>
