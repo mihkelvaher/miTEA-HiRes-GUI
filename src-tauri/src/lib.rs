@@ -34,6 +34,17 @@ impl AppState {
     fn python(&self) -> Option<String> {
         self.settings.lock().unwrap().python_path.clone()
     }
+    /// Select an interpreter. The settings lock is held across the read, the file
+    /// write and the update, so a concurrent `set_settings` (or a second writer)
+    /// can neither undo this nor interleave writes to settings.json.
+    fn set_python(&self, python: String) -> Res<()> {
+        let mut guard = self.settings.lock().unwrap();
+        let mut s = guard.clone();
+        s.python_path = Some(python);
+        write_json(&self.settings_path, &s)?;
+        *guard = s;
+        Ok(())
+    }
 }
 
 type S<'a> = State<'a, AppState>;
@@ -109,9 +120,12 @@ fn set_settings(state: S, mut settings: Settings) -> Res<Settings> {
     settings.workspace_dir = ws.to_string_lossy().into();
     // The interpreter is chosen by automatic setup or `use_python`, never by this form:
     // a Settings window opened before setup finished must not overwrite its result.
-    settings.python_path = state.python();
+    // Hold the lock from reading it to storing the result, so a setup finishing in
+    // between is not overwritten either.
+    let mut guard = state.settings.lock().unwrap();
+    settings.python_path = guard.python_path.clone();
     write_json(&state.settings_path, &settings)?;
-    *state.settings.lock().unwrap() = settings.clone();
+    *guard = settings.clone();
     Ok(settings)
 }
 
@@ -252,11 +266,7 @@ fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: Stri
         // have been closed (or reopened) while setup was running.
         if ok {
             let st = app.state::<AppState>();
-            let mut s = st.settings.lock().unwrap().clone();
-            s.python_path = Some(target_py.clone());
-            if write_json(&st.settings_path, &s).is_ok() {
-                *st.settings.lock().unwrap() = s;
-            }
+            let _ = st.set_python(target_py.clone());
             *st.env.lock().unwrap() = None;
         }
         if !ok {
@@ -388,10 +398,7 @@ async fn ensure_env(app: AppHandle, state: S<'_>, retry: bool) -> Res<EnvStatus>
         return Ok(status("ready", Some(env), None));
     }
     if let Some(env) = managed_env.filter(env_ready) {
-        let mut s = state.settings.lock().unwrap().clone();
-        s.python_path = Some(env.path.clone());
-        write_json(&state.settings_path, &s)?;
-        *state.settings.lock().unwrap() = s;
+        state.set_python(env.path.clone())?;
         *state.env.lock().unwrap() = Some(env.clone());
         return Ok(status("ready", Some(env), None));
     }
@@ -407,6 +414,9 @@ async fn ensure_env(app: AppHandle, state: S<'_>, retry: bool) -> Res<EnvStatus>
     }
     match start_auto_setup(&app, &state) {
         Ok(_) => Ok(status("installing", None, None)),
+        // Another call (a second window, or React StrictMode running the launch effect
+        // twice) started setup while this one was probing: that is not a failure.
+        Err(_) if state.jobs.setup.lock().unwrap().is_some() => Ok(status("installing", None, None)),
         Err(e) => Ok(status("failed", None, Some(e))),
     }
 }
@@ -433,10 +443,7 @@ async fn use_python(state: S<'_>, path: Option<String>) -> Res<PythonEnv> {
     if !env.xlmhg_compiled {
         return Err("This Python's xlmhg is missing its compiled part, so runs would crash. Use “Install miTEA-HiRes into it” to repair it.".into());
     }
-    let mut s = state.settings.lock().unwrap().clone();
-    s.python_path = Some(env.path.clone());
-    write_json(&state.settings_path, &s)?;
-    *state.settings.lock().unwrap() = s;
+    state.set_python(env.path.clone())?;
     *state.env.lock().unwrap() = Some(env.clone());
     Ok(env)
 }
@@ -818,6 +825,14 @@ async fn start_runs(
         std::fs::create_dir_all(&r.results_dir).map_err(|err| format!("Cannot create the output folder: {err}"))?;
     }
     {
+        // Check for setup again while holding its lock until the runs are queued
+        // (same order as run_setup: setup, then queue). Otherwise a setup started after
+        // the check at the top sees no active runs, and the runs then use an
+        // interpreter that `venv --clear` is deleting.
+        let setup = state.jobs.setup.lock().unwrap();
+        if setup.is_some() {
+            return Err("The Python environment is being set up. Start runs when setup has finished.".into());
+        }
         // Save and enqueue under the queue lock, so neither the worker nor list_runs
         // can see a saved-but-not-queued run (which would look interrupted).
         let mut q = state.jobs.queue.lock().unwrap();
@@ -1217,6 +1232,35 @@ mod tests {
         fs::create_dir_all(venv.join("bin")).unwrap();
         fs::write(venv.join("bin/python3"), "").unwrap();
         assert_eq!(resolve_python(venv.to_str().unwrap()).unwrap(), venv.join("bin/python3").to_string_lossy());
+    }
+
+    #[test]
+    fn concurrent_python_selection_matches_file() {
+        let d = tmpdir("settings");
+        let state = Arc::new(AppState {
+            settings: Mutex::new(Settings { workspace_dir: d.to_string_lossy().into(), python_path: None, copy_inputs: true }),
+            settings_path: d.join("settings.json"),
+            app_data: d.clone(),
+            env: Mutex::new(None),
+            jobs: Arc::new(Jobs::default()),
+            setup_error: Mutex::new(None),
+        });
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        st.set_python(format!("/py/{i}/{j}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        // What is on disk is what the app uses.
+        let on_disk: Settings = read_json(&d.join("settings.json")).unwrap();
+        assert_eq!(on_disk.python_path, state.python());
     }
 
     #[test]
