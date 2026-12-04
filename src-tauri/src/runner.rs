@@ -1,0 +1,354 @@
+//! Running external commands: streaming output to the UI and to log files,
+//! progress parsing, cancellation (whole process tree) and the run queue.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::models::*;
+use crate::python::python_env;
+use crate::store::{move_file, Store};
+use crate::util::*;
+
+#[derive(Default)]
+pub struct Jobs {
+    pub pids: Mutex<HashMap<String, u32>>,
+    pub cancelled: Mutex<HashSet<String>>,
+    /// (project_id, run_id) waiting to run. Runs execute one at a time because
+    /// miTEA-HiRes already uses every CPU.
+    pub queue: Mutex<VecDeque<(String, String)>>,
+    pub wake: Condvar,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OutputEvent<'a> {
+    job_id: &'a str,
+    line: &'a str,
+    stream: &'a str,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent<'a> {
+    job_id: &'a str,
+    percent: f64,
+    label: &'a str,
+}
+
+/// Parse a tqdm line such as " 45%|████▌     | 318/706 [00:12<00:15, 25.3it/s]".
+pub fn parse_tqdm(line: &str) -> Option<f64> {
+    let i = line.find("%|")?;
+    let num: String = line[..i].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let num: String = num.chars().rev().collect();
+    num.parse().ok()
+}
+
+pub fn log_command(app: &AppHandle, store: &Store, entry: &CommandEntry) {
+    if let Ok(line) = serde_json::to_string(entry) {
+        let _ = append_line(&store.command_log(entry.project_id.as_deref()), &line);
+    }
+    let _ = app.emit("command-log", entry);
+}
+
+/// Spawn `cmd`, stream stdout/stderr line by line (splitting tqdm `\r` updates),
+/// write a timestamped log, and return the exit code (None if killed by signal).
+pub fn run_streaming(app: &AppHandle, jobs: &Arc<Jobs>, job_id: &str, mut cmd: Command, log: &Path) -> Res<Option<i32>> {
+    python_env(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // so cancel can kill multiprocessing workers too
+    }
+    let mut child = cmd.spawn().map_err(|err| format!("failed to start: {err}"))?;
+    jobs.pids.lock().unwrap().insert(job_id.to_string(), child.id());
+
+    let log = Arc::new(Mutex::new(
+        std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(e)?,
+    ));
+    let mut handles = vec![];
+    for (stream, reader) in [
+        ("stdout", Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>),
+        ("stderr", Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>),
+    ] {
+        let app = app.clone();
+        let log = log.clone();
+        let job = job_id.to_string();
+        handles.push(thread::spawn(move || {
+            let mut r = BufReader::new(reader);
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 4096];
+            let mut last_logged_pct = -10.0;
+            let flush = |raw: &[u8], last: &mut f64| {
+                let line = String::from_utf8_lossy(raw).trim_end().to_string();
+                if line.is_empty() {
+                    return;
+                }
+                if let Some(pct) = parse_tqdm(&line) {
+                    let _ = app.emit("job-progress", ProgressEvent { job_id: &job, percent: pct, label: &line });
+                    // Keep the log readable: one tqdm line per 5%.
+                    if pct - *last < 5.0 && pct < 100.0 {
+                        return;
+                    }
+                    *last = pct;
+                }
+                let _ = app.emit("job-output", OutputEvent { job_id: &job, line: &line, stream });
+                use std::io::Write;
+                let ts = chrono::Local::now().format("%H:%M:%S");
+                let _ = writeln!(log.lock().unwrap(), "[{ts}] {line}");
+            };
+            loop {
+                let n = match r.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                for &b in &byte[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        flush(&buf, &mut last_logged_pct);
+                        buf.clear();
+                    } else {
+                        buf.push(b);
+                    }
+                }
+            }
+            flush(&buf, &mut last_logged_pct);
+        }));
+    }
+    let status = child.wait().map_err(e)?;
+    for h in handles {
+        let _ = h.join();
+    }
+    jobs.pids.lock().unwrap().remove(job_id);
+    Ok(status.code())
+}
+
+/// Kill the whole process tree of a running job.
+pub fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+        let p = pid as i32;
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            libc::kill(-p, libc::SIGKILL);
+        });
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        crate::python::hide_console(&mut c);
+        let _ = c.status();
+    }
+}
+
+pub fn mitea_args(input: &InputSet, dataset_name: &str, results_path: &Path, p: &RunParams) -> Vec<String> {
+    let mut a = vec![
+        "-m".into(),
+        "mitea_hires.main".into(),
+        format!("--data_path={}", input.data_path),
+        format!("--dataset_name={dataset_name}"),
+        format!("--results_path={}", results_path.display()),
+        format!("--species={}", p.species),
+        format!("--miR_figures={}", p.mir_figures),
+    ];
+    let mirs: Vec<&str> = p.mir_list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !mirs.is_empty() {
+        a.push(format!("--miR_list={}", mirs.join(",")));
+    }
+    if input.summary.data_type == "spatial" {
+        a.push(format!("--thresh={}", p.thresh));
+        if let Some(f) = p.filter_spots {
+            a.push(format!("--filter_spots={f}"));
+        }
+    } else {
+        a.push(if p.preprocess { "--preprocess".into() } else { "--nopreprocess".into() });
+        a.push(format!("--sample_size={}", p.sample_size));
+        let pops: Vec<&str> = p.populations.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if pops.len() == 2 {
+            a.push(format!("--populations={}", pops.join(",")));
+        }
+    }
+    if let Some(c) = p.cpus {
+        a.push(format!("--cpus={c}"));
+    }
+    if p.debug {
+        a.push("--debug".into());
+    }
+    a
+}
+
+/// Translate common Python failures into something a non-programmer can act on.
+pub fn error_hint(log: &Path, exit: Option<i32>) -> Option<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(300).collect();
+    let has = |s: &str| tail.iter().any(|l| l.contains(s));
+    if let Some(l) = tail.iter().find(|l| l.contains("UsageError:")) {
+        return Some(l.split("UsageError:").nth(1).unwrap_or(l).trim().to_string());
+    }
+    if has("Cannot take a larger sample than population") {
+        return Some("Sample size is larger than the number of cells in one of the files. Lower the sample size.".into());
+    }
+    if has("MemoryError") || matches!(exit, Some(137) | Some(-9)) || (exit.is_none() && cfg!(unix)) {
+        return Some("The process ran out of memory or was killed. Try fewer cells (sample size), fewer CPUs, or a machine with more RAM.".into());
+    }
+    if has("ModuleNotFoundError") || has("No module named") {
+        return Some("A Python package is missing. Re-install miTEA-HiRes from Settings → Python.".into());
+    }
+    if has("Problem loading spatial coordinates") {
+        return Some("Tissue position file in 'spatial' was not recognised by miTEA-HiRes.".into());
+    }
+    if has("FileNotFoundError") || has("No such file or directory") {
+        return Some("A required input file was not found. Check the file names in the input folder.".into());
+    }
+    if has("PermissionError") {
+        return Some("Permission denied writing a file. Check the workspace / input folder is writable.".into());
+    }
+    if has("No space left on device") {
+        return Some("Disk is full.".into());
+    }
+    tail.iter().find(|l| l.contains("Error") || l.contains("Exception")).map(|l| l.trim().to_string())
+}
+
+fn top_level_files(dir: &Path) -> HashSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .unwrap_or_default()
+}
+
+/// Execute one queued run to completion.
+pub fn execute_run(app: &AppHandle, jobs: &Arc<Jobs>, store: &Store, python: &str, pid: &str, rid: &str) {
+    let Ok(mut run) = store.get_run(pid, rid) else { return };
+    let Ok(mut input) = store.get_input(pid, &run.input_id) else {
+        run.status = "failed".into();
+        run.error_hint = Some("Input set no longer exists.".into());
+        let _ = store.save_run(&run);
+        let _ = app.emit("run-updated", &run);
+        return;
+    };
+    run.status = "running".into();
+    run.started = Some(now());
+    let _ = store.save_run(&run);
+    let _ = app.emit("run-updated", &run);
+
+    let mut entry = CommandEntry {
+        id: run.id.clone(),
+        project_id: Some(pid.into()),
+        kind: "run".into(),
+        label: format!("miTEA-HiRes · {} ({})", run.dataset_name, run.input_name),
+        command: shell_join(python, &run.command),
+        cwd: Some(store.project_dir(pid).to_string_lossy().into()),
+        status: "running".into(),
+        started: now(),
+        ended: None,
+        exit_code: None,
+        log_file: Some(run.log_file.clone()),
+    };
+    log_command(app, store, &entry);
+
+    let data_dir = PathBuf::from(&input.data_path);
+    let before = top_level_files(&data_dir);
+    let log = PathBuf::from(&run.log_file);
+    let _ = append_line(&log, &format!("$ {}\n", entry.command));
+
+    let mut cmd = Command::new(python);
+    cmd.args(&run.command).current_dir(store.project_dir(pid));
+    let result = run_streaming(app, jobs, &run.id, cmd, &log);
+
+    let cancelled = jobs.cancelled.lock().unwrap().remove(&run.id);
+    run.ended = Some(now());
+    match result {
+        Ok(code) => {
+            run.exit_code = code;
+            run.status = if cancelled {
+                "cancelled".into()
+            } else if code == Some(0) {
+                "succeeded".into()
+            } else {
+                "failed".into()
+            };
+            if run.status == "failed" {
+                run.error_hint = error_hint(&log, code);
+            }
+        }
+        Err(err) => {
+            run.status = "failed".into();
+            run.error_hint = Some(err.clone());
+            let _ = append_line(&log, &err);
+        }
+    }
+
+    // miTEA-HiRes caches '<dataset>.pkl' inside data_path and silently prefers it on
+    // later runs, ignoring new sample sizes. Move any new pkl into this run's outputs.
+    for f in top_level_files(&data_dir).difference(&before) {
+        if f.extension().map(|x| x == "pkl").unwrap_or(false) {
+            let dst = PathBuf::from(&run.results_dir).join(f.file_name().unwrap());
+            if move_file(f, &dst).is_ok() {
+                let _ = append_line(&log, &format!("[gui] moved cached {} to run outputs", f.display()));
+            }
+        }
+    }
+    input.summary = crate::inspect::inspect(&data_dir);
+    let _ = store.save_input(pid, &input);
+
+    let out_root = PathBuf::from(&run.results_dir);
+    run.outputs = walk_files(&out_root)
+        .into_iter()
+        .map(|(p, _)| p.strip_prefix(&out_root).unwrap_or(&p).to_string_lossy().replace('\\', "/"))
+        .collect();
+    run.progress = if run.status == "succeeded" { Some(100.0) } else { run.progress };
+    let _ = store.save_run(&run);
+    let _ = app.emit("run-updated", &run);
+
+    entry.status = run.status.clone();
+    entry.ended = run.ended.clone();
+    entry.exit_code = run.exit_code;
+    log_command(app, store, &entry);
+}
+
+/// Background worker draining the run queue one run at a time.
+pub fn spawn_worker<F>(app: AppHandle, jobs: Arc<Jobs>, ctx: F)
+where
+    F: Fn() -> (Store, Option<String>) + Send + 'static,
+{
+    thread::spawn(move || loop {
+        let (pid, rid) = {
+            let mut q = jobs.queue.lock().unwrap();
+            while q.is_empty() {
+                q = jobs.wake.wait(q).unwrap();
+            }
+            q.pop_front().unwrap()
+        };
+        let (store, python) = ctx();
+        match python {
+            Some(python) => execute_run(&app, &jobs, &store, &python, &pid, &rid),
+            None => {
+                if let Ok(mut run) = store.get_run(&pid, &rid) {
+                    run.status = "failed".into();
+                    run.error_hint = Some("No Python environment selected.".into());
+                    run.ended = Some(now());
+                    let _ = store.save_run(&run);
+                    let _ = app.emit("run-updated", &run);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tqdm() {
+        assert_eq!(super::parse_tqdm(" 45%|████▌     | 318/706 [00:12<00:15]"), Some(45.0));
+        assert_eq!(super::parse_tqdm("100%|██████████| 706/706"), Some(100.0));
+        assert_eq!(super::parse_tqdm("I1204 Using 8 cpus."), None);
+    }
+}
