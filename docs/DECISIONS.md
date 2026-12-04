@@ -24,6 +24,7 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 | D10 | **Upstream fixes vs GUI workarounds** | 🟡 Workarounds only. | Several gotchas below are easy upstream PRs: the full miR-list species check, `is not` string comparisons, the substring populations, and a `--no_cache` flag. Worth proposing them to the maintainers. |
 | D11 | **Telemetry / crash reports** | 🟡 None. | Probably keep it that way, since this is research data. |
 | D12 | **Result viewing in-app** | 🟡 Opens the HTML report and the results folder with OS apps. | Could embed the report and figures in the app. |
+| D13 | **Unsaved Settings edits** | 🟡 Clicking outside the Settings window closes it and discards unsaved edits (same as Cancel). | Ask before discarding, or save on close? |
 
 ---
 
@@ -72,6 +73,20 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 - **G34 ✅ Confirmed:** `<dataset>.pkl` is written into the input folder after a preprocessed run (see G1). Output figures live in a folder named `activity maps`, with a space in the name.
 - **G36 ✅ xlmhg imports `pkg_resources`**, which setuptools ≥ 81 removed, and fresh venvs get the newest setuptools. Setup pins `setuptools<81`, and the environment probe imports xlmhg for real so this is caught.
 - **G37 ✅ The xlmhg C-extension problem (G32) is solved for users by prebuilt wheels.** CI builds them per platform (`scripts/build_xlmhg_wheel.py`) and the app bundles them. Rebuilding with a compiler is only a fallback, for platforms without a wheel.
+- **G38 ✅ A truncated `.gz` hung inspection.** A cut-off download makes the gzip decoder return an error on every read, and the barcode reader skipped errors, so dropping such a folder never finished. Reads now stop at the first error and the file is reported as corrupted.
+- **G39 ⚠️ Upstream silently "succeeds" on bad labels.** With `--miR_list=hsa-miR-nonexistent`, or `--populations` that match no cell id, 0.0.19 prints `Done.` and exits 0 with empty or meaningless results. *App:* both are blocked before the run (miRTarBase name check with a case-fix suggestion, population cell counts).
+- **G40 ✅ `--cpus=0` means "all CPUs" upstream** (`cpus or cpu_count()`). The app rejects 0 even when the CPU count is unknown.
+- **G41 🟡 Interrupted runs can leave a half-written `<dataset>.pkl`** in the data folder, because the app moves new `.pkl` files away only when a run ends. Inputs are now re-inspected when a run starts, so the cached-pkl warning shows, but the file is not removed. *Option:* move `.pkl` files newer than the run's start into its outputs when an interrupted run is detected.
+- **G42 🟡 Unverified: the macOS file dialog may resolve symlinks**, so browsing to `venv/bin/python` could select the base interpreter instead of the venv. The Python path can now be typed (or a venv folder given) and every non-scanned choice is probed before it is saved.
+
+### Found in adversarial UI testing (2026-12-04)
+- **U1 ✅ Number fields.** An emptied threshold became `NaN` → `null`, which the backend rejects (and the draft kept it across restarts); `1e5` cells became `1`; letters became `0`. Number fields now keep the typed text, show an inline error and block Run / Save recipe until fixed. Old drafts are repaired on load.
+- **U2 ✅ Comparative mode with blank labels** used to run in Total mode silently. It is now an error.
+- **U3 ✅ Drops.** The same folder twice, two Visium samples at once (merged into one folder), a folder that contains the workspace (copied into itself), symlink loops (endless walk/copy), and partial failure (inputs added but not shown) are handled. Duplicate checks compare real paths.
+- **U4 ✅ Setup.** A second click, a second Settings window, or closing Settings mid-setup could start two installs into one folder or lose the new interpreter. Only one setup runs at a time, it is shown again when Settings is reopened, the backend selects the interpreter when it finishes, and setup and runs exclude each other.
+- **U5 ✅ Runs.** Run double-click, Stop double-click or Stop on a just-finished run, removing an input with an active run, moving the workspace with active runs, and a run cancelled between leaving the queue and starting are handled.
+- **U6 ✅ Recipes.** Updating a recipe deleted in the sidebar recreated it; cancelling the description prompt still saved; old or partial recipe files failed on missing fields; recipe files from a newer app are now refused with a clear message.
+
 - **G35 ✅ Dev-only:** the default Tauri template port 1420 collided with another local Tauri project, which loaded this frontend against its own backend and failed with "Command … not found". Dev port is now 1437.
 
 ---
