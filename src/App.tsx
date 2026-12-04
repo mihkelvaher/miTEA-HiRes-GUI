@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { api, errMsg, Project, PythonEnv, Recipe, Settings } from "./api";
+import { api, EnvStatus, errMsg, Project, PythonEnv, Recipe, Settings } from "./api";
 import ProjectView from "./components/ProjectView";
 import LogPanel from "./components/LogPanel";
 import SettingsModal from "./components/SettingsModal";
@@ -18,6 +18,8 @@ export default function App() {
   const [newName, setNewName] = useState("");
   const [logOpen, setLogOpen] = useState(true);
   const [recipeToApply, setRecipeToApply] = useState<Recipe | null>(null);
+  const [engine, setEngine] = useState<EnvStatus | null>(null);
+  const [setupStep, setSetupStep] = useState<string | null>(null);
 
   const refreshProjects = useCallback(async () => setProjects(await api.listProjects()), []);
   const refreshRecipes = useCallback(async () => setRecipes(await api.listRecipes()), []);
@@ -25,21 +27,32 @@ export default function App() {
     try { setEnv(await api.getEnv(refresh)); } catch (e) { toast(errMsg(e), "error"); }
   }, []);
 
+  /** Check the analysis engine; installs it automatically when missing. */
+  const checkEngine = useCallback(async (retry = false) => {
+    try {
+      const st = await api.ensureEnv(retry);
+      setEngine(st);
+      if (st.state === "ready") { setEnv(st.env); setSetupStep(null); api.getSettings().then(setSettings).catch(() => {}); }
+    } catch (e) { setEngine({ state: "failed", env: null, message: errMsg(e) }); }
+  }, []);
+
   useEffect(() => {
-    api.getSettings().then((s) => {
-      setSettings(s);
-      if (!s.pythonPath) setShowSettings(true);
-    });
+    api.getSettings().then(setSettings);
     refreshProjects();
     refreshRecipes();
-    refreshEnv();
-    // Setup selects the new interpreter in the backend, also when Settings was closed meanwhile.
-    const un = listen<{ ok: boolean }>("setup-finished", () => {
-      api.getSettings().then(setSettings).catch(() => {});
-      refreshEnv(true);
+    checkEngine();
+    const u1 = listen<{ ok: boolean }>("setup-finished", ({ payload }) => {
+      checkEngine();
+      if (payload.ok) toast("Analysis engine ready", "ok");
     });
-    return () => { un.then((f) => f()); };
-  }, [refreshProjects, refreshRecipes, refreshEnv]);
+    const u2 = listen<{ kind: string; status: string; label: string }>("command-log", ({ payload }) => {
+      if (payload.kind === "setup" && payload.status === "running") {
+        setSetupStep(payload.label);
+        setEngine((e) => (e?.state === "installing" ? e : { state: "installing", env: null, message: null }));
+      }
+    });
+    return () => { u1.then((f) => f()); u2.then((f) => f()); };
+  }, [refreshProjects, refreshRecipes, checkEngine]);
 
   useEffect(() => {
     if (current) localStorage.setItem("project", current);
@@ -74,15 +87,19 @@ export default function App() {
   }
 
   const project = projects.find((p) => p.id === current) ?? null;
-  const envOk = !!env && !env.error && !!env.miteaVersion && env.xlmhgCompiled;
+  const envOk = engine?.state === "ready";
+  const badge = !engine ? "Checking engine…"
+    : engine.state === "ready" ? `miTEA ${env?.miteaVersion} · Py ${env?.version}`
+    : engine.state === "installing" ? "Setting up engine…"
+    : "Engine not ready";
 
   return (
     <div className={`app ${logOpen ? "with-log" : ""}`}>
       <aside className="sidebar">
         <div className="brand">miTEA-HiRes</div>
-        <button className={`env-badge ${envOk ? "ok" : "bad"}`} onClick={() => setShowSettings(true)}
-          title={env?.path ?? "No Python selected"}>
-          {envOk ? `miTEA ${env!.miteaVersion} · Py ${env!.version}` : env?.error ? "Python error" : env?.miteaVersion ? "Environment needs repair" : env ? "miTEA-HiRes not installed" : "Set up Python"}
+        <button className={`env-badge ${envOk ? "ok" : engine?.state === "installing" || !engine ? "busy-badge" : "bad"}`}
+          onClick={() => setShowSettings(true)} title={env?.path ?? ""}>
+          {badge}
         </button>
 
         <h3>Projects</h3>
@@ -117,6 +134,22 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {engine && engine.state !== "ready" && (
+          <div className={`engine-banner ${engine.state}`}>
+            {engine.state === "installing" ? (
+              <><strong className="busy">Preparing the analysis engine</strong>
+                <span className="small">First launch only: downloading Python and miTEA-HiRes (a few minutes). You can add data meanwhile.
+                  {setupStep && <> Current step: {setupStep}.</>}</span></>
+            ) : (
+              <><strong>The analysis engine is not ready.</strong>
+                <span className="small">{engine.message}</span>
+                <div className="row">
+                  {engine.state === "failed" && <button className="primary" onClick={() => checkEngine(true)}>Try again</button>}
+                  <button onClick={() => setShowSettings(true)}>Settings</button>
+                </div></>
+            )}
+          </div>
+        )}
         {project && settings ? (
           <ProjectView key={project.id} project={project} settings={settings} env={env} recipes={recipes}
             onRecipesChanged={refreshRecipes} recipeToApply={recipeToApply} onRecipeApplied={() => setRecipeToApply(null)}
@@ -133,9 +166,11 @@ export default function App() {
       {logOpen && <LogPanel projectId={project?.id ?? null} />}
 
       {showSettings && settings && (
-        <SettingsModal settings={settings} env={env}
+        <SettingsModal settings={settings} engine={engine} env={env}
           onClose={() => setShowSettings(false)}
-          onSaved={(s) => { setSettings(s); refreshEnv(true); refreshProjects(); refreshRecipes(); }} />
+          onReinstall={() => checkEngine(true)}
+          onEngineChanged={() => { refreshEnv(true); checkEngine(); }}
+          onSaved={(s) => { setSettings(s); refreshProjects(); refreshRecipes(); }} />
       )}
       <Toasts />
     </div>

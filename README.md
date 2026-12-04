@@ -37,10 +37,11 @@ cd src-tauri && cargo test
 
 ## End-user setup
 
-Nothing to install beforehand. On first launch, **Set up automatically** uses the bundled `uv` to download
+Nothing to install and nothing to click. On first launch the app sets up its analysis engine by itself (a banner shows
+progress, and failures offer *Try again*). It uses the bundled `uv` to download
 a standalone Python 3.10 and install the pinned `mitea-hires` plus the bundled, working xlmhg wheel. All of it
 goes into the app's own data folder, and an internet connection is needed once. An existing Python 3.8–3.10
-can be used instead under *Advanced*.
+can be used instead under *Settings → Advanced*.
 
 ## Workspace layout
 

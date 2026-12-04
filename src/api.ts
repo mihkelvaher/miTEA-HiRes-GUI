@@ -48,6 +48,12 @@ export interface PythonEnv {
   managed: boolean; xlmhgCompiled: boolean; error: string | null;
 }
 
+export interface EnvStatus {
+  state: "ready" | "installing" | "failed" | "unavailable";
+  env: PythonEnv | null;
+  message: string | null;
+}
+
 export const DEFAULT_PARAMS: RunParams = {
   species: "homo_sapiens", mirFigures: "top_10", mirList: [], populations: [],
   preprocess: true, sampleSize: 10000, thresh: 0.00001, filterSpots: null, cpus: null, debug: false,
@@ -61,6 +67,8 @@ export const api = {
   probePython: (path: string) => invoke<PythonEnv>("probe_python", { path }),
   setupStatus: () => invoke<string | null>("setup_status"),
   autoSetup: () => invoke<string>("auto_setup"),
+  ensureEnv: (retry = false) => invoke<EnvStatus>("ensure_env", { retry }),
+  usePython: (path: string | null) => invoke<PythonEnv>("use_python", { path }),
   hasUv: () => invoke<boolean>("has_uv"),
   setupEnv: (basePython: string, upgradeOnly: boolean) => invoke<string>("setup_env", { basePython, upgradeOnly }),
   listProjects: () => invoke<Project[]>("list_projects"),

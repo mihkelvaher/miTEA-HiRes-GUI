@@ -23,6 +23,8 @@ pub struct AppState {
     app_data: PathBuf,
     env: Mutex<Option<PythonEnv>>,
     jobs: Arc<Jobs>,
+    /// Why the last automatic setup failed (cleared when a new one starts).
+    setup_error: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -105,18 +107,11 @@ fn set_settings(state: S, mut settings: Settings) -> Res<Settings> {
     }
     check_workspace(&ws)?;
     settings.workspace_dir = ws.to_string_lossy().into();
-    settings.python_path = settings.python_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(String::from);
-    if let Some(py) = &settings.python_path {
-        if state.python().as_deref() != Some(py.as_str()) {
-            settings.python_path = Some(resolve_python(py)?);
-        }
-    }
-    let changed_python = state.python() != settings.python_path;
+    // The interpreter is chosen by automatic setup or `use_python`, never by this form:
+    // a Settings window opened before setup finished must not overwrite its result.
+    settings.python_path = state.python();
     write_json(&state.settings_path, &settings)?;
     *state.settings.lock().unwrap() = settings.clone();
-    if changed_python {
-        *state.env.lock().unwrap() = None;
-    }
     Ok(settings)
 }
 
@@ -237,10 +232,21 @@ fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: Stri
             log_command(&app, &store, &entry);
             entry.status == "succeeded"
         };
-        let mut ok = steps.iter().enumerate().all(|(i, s)| run(i, s));
+        let mut failed_step: Option<String> = None;
+        let mut ok = true;
+        for (i, s) in steps.iter().enumerate() {
+            if !run(i, s) {
+                ok = false;
+                failed_step = Some(s.label.clone());
+                break;
+            }
+        }
         if ok && !python::probe(&target_py, &app_data).xlmhg_compiled {
             let fix = step("Build xlmhg C extension (no prebuilt wheel; needs a C compiler)", target_py.clone(), &["-c", python::FIX_XLMHG], &[]);
             ok = run(steps.len(), &fix) && python::probe(&target_py, &app_data).xlmhg_compiled;
+            if !ok {
+                failed_step = Some(fix.label.clone());
+            }
         }
         // Select the new interpreter here rather than in the Settings window, which may
         // have been closed (or reopened) while setup was running.
@@ -252,6 +258,19 @@ fn run_setup(app: AppHandle, state: &AppState, steps: Vec<Step>, target_py: Stri
                 *st.settings.lock().unwrap() = s;
             }
             *st.env.lock().unwrap() = None;
+        }
+        if !ok {
+            let tail = std::fs::read_to_string(&log).unwrap_or_default();
+            let last = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            let offline = tail.contains("dns error") || tail.contains("Failed to fetch") || tail.contains("Could not connect")
+                || tail.contains("network") || tail.contains("timed out");
+            let msg = format!(
+                "“{}” failed.{} {}",
+                failed_step.unwrap_or_else(|| "Setup".into()),
+                if offline { " The computer seems to be offline or a firewall blocks downloads; an internet connection is needed once." } else { "" },
+                last.chars().take(300).collect::<String>()
+            );
+            *app.state::<AppState>().setup_error.lock().unwrap() = Some(msg);
         }
         *jobs.setup.lock().unwrap() = None;
         let _ = app.emit("setup-finished", serde_json::json!({ "jobId": gid, "ok": ok, "python": target_py }));
@@ -297,6 +316,11 @@ pub const SETUPTOOLS_PIN: &str = "setuptools<81";
 /// xlmhg wheel. Nothing outside the app's data folder is touched.
 #[tauri::command]
 fn auto_setup(app: AppHandle, state: S) -> Res<String> {
+    start_auto_setup(&app, &state)
+}
+
+fn start_auto_setup(app: &AppHandle, state: &AppState) -> Res<String> {
+    *state.setup_error.lock().unwrap() = None;
     let uv = find_uv().ok_or("The bundled 'uv' tool is missing from this build. Use Advanced setup with an existing Python 3.8–3.10.")?;
     let uv = uv.to_string_lossy().to_string();
     let venv_dir = state.app_data.join("python-env");
@@ -308,7 +332,7 @@ fn auto_setup(app: AppHandle, state: S) -> Res<String> {
     ];
     let venv = venv_dir.to_string_lossy().to_string();
     let mut install: Vec<String> = vec!["pip".into(), "install".into(), "--python".into(), venv_py.clone()];
-    if let Some(w) = wheels_dir(&app) {
+    if let Some(w) = wheels_dir(app) {
         install.push("--find-links".into());
         install.push(w.to_string_lossy().into());
     }
@@ -325,7 +349,96 @@ fn auto_setup(app: AppHandle, state: S) -> Res<String> {
             env: env.clone(),
         },
     ];
-    run_setup(app, &state, steps, venv_py)
+    run_setup(app.clone(), state, steps, venv_py)
+}
+
+fn env_ready(env: &PythonEnv) -> bool {
+    env.error.is_none() && env.mitea_version.is_some() && env.xlmhg_compiled
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct EnvStatus {
+    /// "ready" | "installing" | "failed" | "unavailable"
+    state: String,
+    env: Option<PythonEnv>,
+    message: Option<String>,
+}
+
+/// Make sure a working analysis engine exists, installing it automatically if needed.
+/// Order: the selected interpreter → the app's own environment → automatic setup.
+/// `retry` restarts setup after a failure; without it a failure is reported, not retried.
+#[tauri::command]
+async fn ensure_env(app: AppHandle, state: S<'_>, retry: bool) -> Res<EnvStatus> {
+    let status = |s: &str, env: Option<PythonEnv>, m: Option<String>| EnvStatus { state: s.into(), env, message: m };
+    if state.jobs.setup.lock().unwrap().is_some() {
+        return Ok(status("installing", None, None));
+    }
+    let app_data = state.app_data.clone();
+    let current = state.python();
+    let managed = python::managed_venv_python(&app_data);
+    let (cur_env, managed_env) = blocking(move || {
+        let cur = current.map(|p| python::probe(&p, &app_data));
+        let man = if managed.is_file() { Some(python::probe(&managed.to_string_lossy(), &app_data)) } else { None };
+        Ok((cur, man))
+    })
+    .await?;
+    if let Some(env) = cur_env.filter(env_ready) {
+        *state.env.lock().unwrap() = Some(env.clone());
+        return Ok(status("ready", Some(env), None));
+    }
+    if let Some(env) = managed_env.filter(env_ready) {
+        let mut s = state.settings.lock().unwrap().clone();
+        s.python_path = Some(env.path.clone());
+        write_json(&state.settings_path, &s)?;
+        *state.settings.lock().unwrap() = s;
+        *state.env.lock().unwrap() = Some(env.clone());
+        return Ok(status("ready", Some(env), None));
+    }
+    if let Some(err) = state.setup_error.lock().unwrap().clone() {
+        if !retry {
+            return Ok(status("failed", None, Some(err)));
+        }
+    }
+    if find_uv().is_none() {
+        return Ok(status("unavailable", None, Some(
+            "This build does not include its installer tool. Choose an existing Python 3.8–3.10 in Settings → Advanced.".into(),
+        )));
+    }
+    match start_auto_setup(&app, &state) {
+        Ok(_) => Ok(status("installing", None, None)),
+        Err(e) => Ok(status("failed", None, Some(e))),
+    }
+}
+
+/// Advanced: switch to an existing interpreter. It must already run miTEA-HiRes;
+/// `None` goes back to the app's own environment.
+#[tauri::command]
+async fn use_python(state: S<'_>, path: Option<String>) -> Res<PythonEnv> {
+    if state.jobs.setup.lock().unwrap().is_some() || !state.jobs.active_runs().is_empty() {
+        return Err("Wait until setup and runs have finished before switching Python.".into());
+    }
+    let app_data = state.app_data.clone();
+    let path = match path {
+        Some(p) => resolve_python(&p)?,
+        None => python::managed_venv_python(&app_data).to_string_lossy().to_string(),
+    };
+    let env = blocking(move || Ok(python::probe(&path, &app_data))).await?;
+    if let Some(e) = &env.error {
+        return Err(format!("This does not run as Python: {e}"));
+    }
+    if env.mitea_version.is_none() {
+        return Err("miTEA-HiRes is not installed in this Python. Use “Install miTEA-HiRes into it” first.".into());
+    }
+    if !env.xlmhg_compiled {
+        return Err("This Python's xlmhg is missing its compiled part, so runs would crash. Use “Install miTEA-HiRes into it” to repair it.".into());
+    }
+    let mut s = state.settings.lock().unwrap().clone();
+    s.python_path = Some(env.path.clone());
+    write_json(&state.settings_path, &s)?;
+    *state.settings.lock().unwrap() = s;
+    *state.env.lock().unwrap() = Some(env.clone());
+    Ok(env)
 }
 
 /// Advanced: create a venv from a given interpreter, or (upgrade_only) install/update
@@ -954,6 +1067,7 @@ pub fn run() {
                 settings_path,
                 app_data,
                 env: Mutex::new(None),
+                setup_error: Mutex::new(None),
                 jobs: Arc::new(Jobs::default()),
             };
             let jobs = state.jobs.clone();
@@ -975,6 +1089,8 @@ pub fn run() {
             setup_status,
             setup_env,
             auto_setup,
+            ensure_env,
+            use_python,
             has_uv,
             list_projects,
             create_project,

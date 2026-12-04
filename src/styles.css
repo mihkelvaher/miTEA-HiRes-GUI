@@ -134,3 +134,7 @@ button.big { padding: 9px 18px; font-size: 15px; }
 .ok-box { background: #dcfce7; color: #166534; padding: 8px 12px; border-radius: 8px; }
 @media (prefers-color-scheme: dark) { .ok-box { background: #14321f; color: #86efac; } }
 .advanced { border-left: 2px solid var(--border); padding-left: 12px; margin-top: 6px; }
+.env-badge.busy-badge { color: var(--accent); }
+.engine-banner { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; border-radius: 10px; margin-bottom: 12px; border: 1px solid var(--border); }
+.engine-banner.installing { background: var(--accent-weak); border-color: var(--accent); }
+.engine-banner.failed, .engine-banner.unavailable { background: rgba(185, 28, 28, .07); border-color: var(--err); }
