@@ -103,7 +103,7 @@ export default function SettingsModal({ settings, env, onClose, onSaved }: Props
   const selected = found?.find((x) => x.path === s.pythonPath) ?? (probe?.path === s.pythonPath ? probe : null);
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div className="modal-bg">
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <h2>Settings</h2>
 

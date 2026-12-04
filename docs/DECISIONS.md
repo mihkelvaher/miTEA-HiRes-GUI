@@ -24,7 +24,7 @@ Status: 🟡 open decision (a default is in place) · ✅ handled in the app · 
 | D10 | **Upstream fixes vs GUI workarounds** | 🟡 Workarounds only. | Several gotchas below are easy upstream PRs: the full miR-list species check, `is not` string comparisons, the substring populations, and a `--no_cache` flag. Worth proposing them to the maintainers. |
 | D11 | **Telemetry / crash reports** | 🟡 None. | Probably keep it that way, since this is research data. |
 | D12 | **Result viewing in-app** | 🟡 Opens the HTML report and the results folder with OS apps. | Could embed the report and figures in the app. |
-| D13 | **Unsaved Settings edits** | 🟡 Clicking outside the Settings window closes it and discards unsaved edits (same as Cancel). | Ask before discarding, or save on close? |
+| D13 | **Unsaved Settings edits** | ✅ Decided: clicking outside a dialog does nothing. Dialogs close only via their own Cancel / Save / Close buttons. | — |
 
 ---
 

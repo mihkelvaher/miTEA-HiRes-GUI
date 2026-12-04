@@ -87,7 +87,7 @@ function LogModal({ run, onClose }: { run: RunRecord; onClose: () => void }) {
     return () => { alive = false; clearInterval(t); };
   }, [run.logFile]);
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div className="modal-bg">
       <div className="modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="row"><h3 className="grow">{run.datasetName} — log</h3>
           <button onClick={() => api.openPath(run.logFile).catch((e) => toast(errMsg(e), "error"))}>Open file</button>
