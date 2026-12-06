@@ -599,14 +599,23 @@ fn plan_drop(paths: &[PathBuf], workspace: &Path, existing: &[InputSet]) -> Res<
     if groups.is_empty() {
         return Err("No data files or folders in the drop (only system files such as .DS_Store).".into());
     }
-    let sorted = |v: &[String]| {
-        let mut v: Vec<String> = v.to_vec();
+    // Compare resolved paths: the same folder can be spelled differently (8.3 short names,
+    // letter case on Windows/macOS, `..`, links, or a stored `\\?\` prefix).
+    let key = |s: &str| {
+        let p = Path::new(s);
+        let r = p.canonicalize().map(util::simplify_path).unwrap_or_else(|_| util::simplify_path(p.to_path_buf()));
+        let k = r.to_string_lossy().to_string();
+        if cfg!(windows) { k.to_lowercase() } else { k }
+    };
+    let keys = |v: &[String]| {
+        let mut v: Vec<String> = v.iter().map(|s| key(s)).collect();
         v.sort();
         v
     };
     for (name, members, _) in &groups {
         let originals: Vec<String> = members.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        if let Some(i) = existing.iter().find(|i| sorted(&i.original_paths) == originals) {
+        let wanted = keys(&originals);
+        if let Some(i) = existing.iter().find(|i| keys(&i.original_paths) == wanted) {
             return Err(format!("'{name}' was already added to this project (as '{}'). Nothing was added.", i.name));
         }
     }
