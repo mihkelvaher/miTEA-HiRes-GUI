@@ -5,6 +5,10 @@ on:
   push:
     tags: ["v*"]
 
+# Needed to create the draft release on tag pushes.
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
